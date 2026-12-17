@@ -3,7 +3,7 @@
 A fast, secure multi-account manager for Roblox, written in Rust (Tauri 2).
 It's a from-scratch alternative to ic3w0lf's Roblox Account Manager with a modern UI and more features.
 
-![Accounts](docs/accounts.png)
+![Accounts](site/assets/rb-accounts.webp)
 
 ## Features
 
@@ -38,6 +38,11 @@ It's a from-scratch alternative to ic3w0lf's Roblox Account Manager with a moder
 - Auto-lock after inactivity, password-encrypted backups you can restore on another PC.
 - Login and browser windows load roblox.com with no access to Lowdy's internals. Cookies are only ever sent to roblox.com.
 
+**Updates**
+- Lowdy checks GitHub Releases for a new version a few seconds after it starts and every 6 hours after that.
+- With *Install updates automatically* on (Settings), it installs the update by itself while no Roblox clients launched by Lowdy are running. Otherwise a banner offers *Restart & update*.
+- Updates are signed, and Lowdy refuses any update that isn't signed with the project's key.
+
 **Quality of life**
 - Command palette (`Ctrl+K`), live session timers, activity log and launch history, system tray (keep running in the background), accent colors and compact mode.
 
@@ -62,6 +67,19 @@ cargo test --lib     # unit tests
 
 **UI preview without building:** serve the `ui` folder (`python -m http.server` inside it) and open it in a browser. It runs on demo data.
 
+## Releasing an update
+
+One-time setup: add the signing key as a repository secret named `TAURI_SIGNING_PRIVATE_KEY` (Settings > Secrets and variables > Actions). The matching public key is in `src-tauri/tauri.conf.json`. If the key is lost, installed copies can't update any more, so keep a copy somewhere safe.
+
+For each release:
+1. Raise `version` in `src-tauri/tauri.conf.json` and `src-tauri/Cargo.toml`.
+2. Commit, then push a tag with that version: `git tag v1.1.1 && git push origin v1.1.1`.
+3. The *Build Lowdy for Windows* workflow builds the installer, signs it and publishes a GitHub release with `latest.json`. Installed copies pick it up on their next check, and the lowdy.app download button points at it straight away.
+
+## Website
+
+`site/` is lowdy.app: the Minecraft launcher page, the Roblox page (`roblox.html`), help and privacy. See `site/README.md`.
+
 ## Project layout
 
 ```
@@ -76,6 +94,8 @@ src-tauri/src/
   sessions.rs       Launch queue, process tracking, auto-rejoin watchdog
   platform.rs       Windows: multi-instance mutex, DPAPI, window titles/tiling, priority
   commands.rs       Everything the UI can call
+  updater.rs        Auto-update from GitHub Releases
+site/               lowdy.app
 ```
 
 ## Notes
