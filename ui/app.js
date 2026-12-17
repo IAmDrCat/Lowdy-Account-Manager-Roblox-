@@ -1311,7 +1311,7 @@ const actions = {
     const v = await modal({
       title: 'Save launch preset',
       body: `<p class="muted small">Saves ${ids.length} account${ids.length > 1 ? 's' : ''}${S.target ? ` + ${esc(S.target.label)}` : ' (no game — add one first for one-click launch)'}. Run it anytime from the sidebar.</p>
-        <label>Name<input name="name" placeholder="e.g. Farm squad → Blox Fruits" autofocus required></label>
+        <label>Name<input name="name" placeholder="e.g. Farm squad" autofocus required></label>
         <label class="check-row"><input type="checkbox" name="tile" checked> Arrange windows after launching</label>`,
       confirm: 'Save preset',
     });

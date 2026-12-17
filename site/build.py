@@ -196,7 +196,7 @@ page("index", "Lowdy Launcher for Minecraft: Java Edition",
       <p class="say">Lowdy for Roblox keeps your accounts in one encrypted place and starts as many as you like, in the same game or spread across servers.</p>
       <a class="button" href="roblox.html">See Lowdy for Roblox</a>
     </div>
-    <a class="shot" href="roblox.html"><img loading="lazy" src="assets/rb-accounts.webp" width="1960" height="1218" alt="Lowdy for Roblox, showing nine accounts as cards, two of them selected and ready to launch into Blox Fruits."></a>
+    <a class="shot" href="roblox.html"><img loading="lazy" src="assets/rb-accounts.webp" width="1960" height="1218" alt="Lowdy for Roblox, showing nine accounts as cards, two of them selected and ready to launch."></a>
   </div>
 </section>
 ''', '<link rel="stylesheet" href="assets/home.css">\n', '<script src="assets/home.js"></script>\n')
@@ -216,7 +216,7 @@ page("roblox", "Lowdy for Roblox: a multi-account manager for Windows",
     </div>
   </div>
 </main>
-<img class="window" src="assets/rb-accounts.webp" width="1960" height="1218" alt="The Lowdy window with nine Roblox accounts as cards. Two are selected, and the Launch button is ready to start them in Blox Fruits.">
+<img class="window" src="assets/rb-hero.webp" width="1960" height="1192" alt="The Lowdy window with nine Roblox accounts as cards, and one account opened on the side with its Robux, a Robux trend and a Play button.">
 </div>
 
 <section class="band" id="features">
@@ -231,7 +231,7 @@ page("roblox", "Lowdy for Roblox: a multi-account manager for Windows",
         <li><b>Open roblox.com as any account</b><span>In its own window, already signed in.</span></li>
       </ul>
     </div>
-    <img loading="lazy" src="assets/rb-drawer.webp" width="1960" height="1218" alt="An account called Nova opened on the side, with its Robux, Premium, a Robux trend, a Play button, and fields for nickname, folder, tags and color.">
+    <img loading="lazy" src="assets/rb-accounts.webp" width="1960" height="1218" alt="Nine accounts as cards showing who is online, in a game or rejoining. Two are selected, with buttons to launch, move, tag or check them together.">
   </div>
 </section>
 
@@ -254,7 +254,7 @@ page("roblox", "Lowdy for Roblox: a multi-account manager for Windows",
       <h2>Choose the server, not just the game</h2>
       <p class="say">See every server with its players, ping and frame rate. Join one, join the emptiest one that fits everyone, or spread your accounts across different servers.</p>
     </div>
-    <img loading="lazy" src="assets/rb-servers.webp" width="1960" height="1218" alt="The server browser for Blox Fruits, listing servers with player bars, ping, frame rate and a Join button for each.">
+    <img loading="lazy" src="assets/rb-servers.webp" width="1960" height="1218" alt="The server browser for a game, listing servers with player bars, ping, frame rate and a Join button for each.">
   </div>
 </section>
 

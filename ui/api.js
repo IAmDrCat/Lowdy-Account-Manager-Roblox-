@@ -23,11 +23,11 @@ const min = 60_000;
 const uid = () => Math.random().toString(36).slice(2, 10) + '-' + Math.random().toString(36).slice(2, 6);
 
 const games = [
-  { placeId: 2753915549, universeId: 994732206, name: 'Blox Fruits', creator: 'Gamer Robot Inc', favorite: true, lastPlayed: now - 20 * min, playing: 412883 },
-  { placeId: 8737899170, universeId: 3317771874, name: 'Pet Simulator 99', creator: 'BIG Games Pets', favorite: true, lastPlayed: now - 3 * 60 * min, playing: 98211 },
-  { placeId: 920587237, universeId: 383310974, name: 'Adopt Me!', creator: 'Uplift Games', favorite: false, lastPlayed: now - 26 * 60 * min, playing: 145004 },
-  { placeId: 4924922222, universeId: 1686885941, name: 'Brookhaven RP', creator: 'Wolfpaq Games', favorite: false, lastPlayed: now - 3 * 24 * 60 * min, playing: 501220 },
-  { placeId: 606849621, universeId: 245683, name: 'Jailbreak', creator: 'Badimo', favorite: false, lastPlayed: null, playing: 23110 },
+  { placeId: 1000000001, universeId: 994732206, name: 'Adventure game', creator: 'Example Studio', favorite: true, lastPlayed: now - 20 * min, playing: 412883 },
+  { placeId: 1000000002, universeId: 3317771874, name: 'Pet game', creator: 'Example Studio', favorite: true, lastPlayed: now - 3 * 60 * min, playing: 98211 },
+  { placeId: 1000000003, universeId: 383310974, name: 'Roleplay game', creator: 'Example Studio', favorite: false, lastPlayed: now - 26 * 60 * min, playing: 145004 },
+  { placeId: 1000000004, universeId: 1686885941, name: 'Town game', creator: 'Example Studio', favorite: false, lastPlayed: now - 3 * 24 * 60 * min, playing: 501220 },
+  { placeId: 1000000005, universeId: 245683, name: 'Racing game', creator: 'Example Studio', favorite: false, lastPlayed: null, playing: 23110 },
 ];
 const folders = [
   { id: 'f1', name: 'Farming', color: '#22c55e', order: 0 },
@@ -41,48 +41,48 @@ const mk = (i, username, display, extra = {}) => ({
 });
 const accounts = [
   mk(1, 'NovaStrike_01', 'Nova', { folder: 'f3', favorite: true, premium: true, robux: 18450, tags: ['main'], alias: 'Main', notes: 'Trading account. 2FA on.', hasLogin: true }),
-  mk(2, 'fruitfarm_alpha', 'Alpha', { folder: 'f1', autoRejoin: true, tags: ['bf', 'afk'] }),
-  mk(3, 'fruitfarm_bravo', 'Bravo', { folder: 'f1', autoRejoin: true, tags: ['bf', 'afk'] }),
-  mk(4, 'fruitfarm_charlie', 'Charlie', { folder: 'f1', autoRejoin: true, tags: ['bf', 'afk'] }),
-  mk(5, 'fruitfarm_delta', 'Delta', { folder: 'f1', autoRejoin: true, tags: ['bf'], sessionOk: false }),
-  mk(6, 'PetVaultKeeper', 'Keeper', { folder: 'f2', tags: ['ps99', 'storage'], robux: 920 }),
-  mk(7, 'huge_hunter_x', 'Hunter', { folder: 'f2', tags: ['ps99'], premium: true }),
+  mk(2, 'farm_alpha', 'Alpha', { folder: 'f1', autoRejoin: true, tags: ['grind', 'afk'] }),
+  mk(3, 'farm_bravo', 'Bravo', { folder: 'f1', autoRejoin: true, tags: ['grind', 'afk'] }),
+  mk(4, 'farm_charlie', 'Charlie', { folder: 'f1', autoRejoin: true, tags: ['grind', 'afk'] }),
+  mk(5, 'farm_delta', 'Delta', { folder: 'f1', autoRejoin: true, tags: ['grind'], sessionOk: false }),
+  mk(6, 'PetVaultKeeper', 'Keeper', { folder: 'f2', tags: ['pets', 'storage'], robux: 920 }),
+  mk(7, 'hunter_x', 'Hunter', { folder: 'f2', tags: ['pets'], premium: true }),
   mk(8, 'mapleleaf_rp', 'Maple', { tags: ['rp'] }),
   mk(9, 'quietbuilder42', 'Builder', { tags: [] }),
 ];
 const presence = {
   a1: { userPresenceType: 1, lastLocation: 'Website', userId: accounts[0].userId },
-  a2: { userPresenceType: 2, lastLocation: 'Blox Fruits', userId: accounts[1].userId },
-  a3: { userPresenceType: 2, lastLocation: 'Blox Fruits', userId: accounts[2].userId },
+  a2: { userPresenceType: 2, lastLocation: 'Adventure game', userId: accounts[1].userId },
+  a3: { userPresenceType: 2, lastLocation: 'Adventure game', userId: accounts[2].userId },
   a4: { userPresenceType: 0, userId: accounts[3].userId },
-  a7: { userPresenceType: 2, lastLocation: 'Pet Simulator 99', userId: accounts[6].userId },
+  a7: { userPresenceType: 2, lastLocation: 'Pet game', userId: accounts[6].userId },
   a9: { userPresenceType: 3, lastLocation: 'Studio', userId: accounts[8].userId },
 };
-const bf = { kind: 'place', placeId: 2753915549, jobId: null };
-const sess = (id, label, extra) => ({ accountId: id, label, target: bf, targetLabel: 'Blox Fruits', pid: null, status: 'running', startedAt: now - 47 * min, restarts: 0, lastInGame: now, location: 'Blox Fruits', nextRejoinAt: null, message: null, ...extra });
+const bf = { kind: 'place', placeId: 1000000001, jobId: null };
+const sess = (id, label, extra) => ({ accountId: id, label, target: bf, targetLabel: 'Adventure game', pid: null, status: 'running', startedAt: now - 47 * min, restarts: 0, lastInGame: now, location: 'Adventure game', nextRejoinAt: null, message: null, ...extra });
 let sessions = {
   sessions: [
-    sess('a2', 'fruitfarm_alpha', { pid: 14212 }),
-    sess('a3', 'fruitfarm_bravo', { pid: 15880, startedAt: now - 3 * 60 * min, restarts: 2 }),
-    sess('a4', 'fruitfarm_charlie', { status: 'rejoining', nextRejoinAt: now + 18_000, location: null, restarts: 1 }),
-    sess('a7', 'huge_hunter_x', { pid: 9120, target: { kind: 'place', placeId: 8737899170 }, targetLabel: 'Pet Simulator 99', location: 'Pet Simulator 99', startedAt: now - 12 * min }),
+    sess('a2', 'farm_alpha', { pid: 14212 }),
+    sess('a3', 'farm_bravo', { pid: 15880, startedAt: now - 3 * 60 * min, restarts: 2 }),
+    sess('a4', 'farm_charlie', { status: 'rejoining', nextRejoinAt: now + 18_000, location: null, restarts: 1 }),
+    sess('a7', 'hunter_x', { pid: 9120, target: { kind: 'place', placeId: 1000000002 }, targetLabel: 'Pet game', location: 'Pet game', startedAt: now - 12 * min }),
   ],
   untracked: 0,
 };
 const logs = [
-  { at: now - 1 * min, level: 'warn', message: "fruitfarm_charlie's client closed. Rejoining in 20s." },
-  { at: now - 12 * min, level: 'info', message: 'Launching huge_hunter_x → Pet Simulator 99' },
-  { at: now - 47 * min, level: 'info', message: 'Launching fruitfarm_alpha → Blox Fruits' },
+  { at: now - 1 * min, level: 'warn', message: "farm_charlie's client closed. Rejoining in 20s." },
+  { at: now - 12 * min, level: 'info', message: 'Launching hunter_x → Pet game' },
+  { at: now - 47 * min, level: 'info', message: 'Launching farm_alpha → Adventure game' },
   { at: now - 50 * min, level: 'warn', message: '1 account session(s) have expired. Log in to them again.' },
 ];
-const history = accounts.slice(0, 6).map((a, i) => ({ at: now - i * 37 * min, accountId: a.id, account: a.username, targetLabel: i % 3 ? 'Blox Fruits' : 'Pet Simulator 99', ok: i !== 4, message: i === 4 ? "This account's session has expired." : i === 2 ? 'Auto-rejoin' : '' }));
+const history = accounts.slice(0, 6).map((a, i) => ({ at: now - i * 37 * min, accountId: a.id, account: a.username, targetLabel: i % 3 ? 'Adventure game' : 'Pet game', ok: i !== 4, message: i === 4 ? "This account's session has expired." : i === 2 ? 'Auto-rejoin' : '' }));
 let settings = {
   multiRoblox: true, launchDelaySecs: 8, renameWindows: true, lowPriority: false, autoRejoin: true, rejoinOnDisconnect: true,
   rejoinAfterMinutes: 3, autoLockMinutes: 0, minimizeToTray: false, presenceIntervalSecs: 45, accent: '#e5396b', theme: 'raspberry', density: 'comfortable', view: 'grid', lastTarget: '',
   notifications: true, discordWebhook: '', discordEnabled: false, autoUpdate: true,
 };
 let presets = [
-  { id: 'p1', name: 'Farm squad → Blox Fruits', accountIds: ['a2', 'a3', 'a4', 'a5'], target: bf, targetLabel: 'Blox Fruits', tile: true },
+  { id: 'p1', name: 'Farm squad → Adventure game', accountIds: ['a2', 'a3', 'a4', 'a5'], target: bf, targetLabel: 'Adventure game', tile: true },
   { id: 'p2', name: 'Traders online', accountIds: ['a6', 'a7'], target: { kind: 'app' }, targetLabel: 'Roblox app', tile: false },
 ];
 // enrich demo accounts with history + flags
