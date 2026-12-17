@@ -34,6 +34,7 @@ fn changed(app: &AppHandle) {
 
 fn apply_runtime_settings(st: &AppState, s: &Settings) {
     st.minimize_to_tray.store(s.minimize_to_tray, Ordering::SeqCst);
+    st.auto_update.store(s.auto_update, Ordering::SeqCst);
     if s.multi_roblox {
         let _ = st.ensure_multi();
     } else {

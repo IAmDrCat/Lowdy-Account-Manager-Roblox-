@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Lowdy",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "identifier": "app.rodeck.manager",
   "build": {
     "frontendDist": "../ui"
@@ -26,7 +26,10 @@
   },
   "bundle": {
     "active": true,
-    "targets": ["nsis", "msi"],
+    "targets": [
+      "nsis",
+      "msi"
+    ],
     "shortDescription": "Multi-account manager for Roblox",
     "icon": [
       "icons/32x32.png",
@@ -36,7 +39,21 @@
       "icons/icon.png"
     ],
     "windows": {
-      "webviewInstallMode": { "type": "downloadBootstrapper" }
+      "webviewInstallMode": {
+        "type": "downloadBootstrapper"
+      }
+    },
+    "createUpdaterArtifacts": true
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEEzRURDNjQ0MkI3QzVBQTMKUldTaldud3JSTWJ0b3laQjI3Q3Brai9ST3IxeE0yWFUzRkZxT2pSQ0hrMkFOQko2L1FLamoxM3AK",
+      "endpoints": [
+        "https://github.com/IAmDrCat/Lowdy-Account-Manager-Roblox-/releases/latest/download/latest.json"
+      ],
+      "windows": {
+        "installMode": "passive"
+      }
     }
   }
 }

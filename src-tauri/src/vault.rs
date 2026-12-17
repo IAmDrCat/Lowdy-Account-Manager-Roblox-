@@ -129,6 +129,7 @@ pub struct Settings {
     pub notifications: bool,
     pub discord_webhook: String,
     pub discord_enabled: bool,
+    pub auto_update: bool,
 }
 
 impl Default for Settings {
@@ -152,6 +153,7 @@ impl Default for Settings {
             notifications: true,
             discord_webhook: String::new(),
             discord_enabled: false,
+            auto_update: true,
         }
     }
 }

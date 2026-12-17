@@ -6,6 +6,7 @@ mod platform;
 mod roblox;
 mod sessions;
 mod state;
+mod updater;
 mod vault;
 
 use state::AppState;
@@ -28,11 +29,13 @@ pub fn run() {
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| show_main(app)))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
             let dir = app.path().app_data_dir()?;
             // Clear any throwaway sign-in profiles left over from a previous run.
             let _ = std::fs::remove_dir_all(dir.join("tmp-login"));
             app.manage(AppState::new(Vault::new(&dir)));
+            app.manage(updater::UpdateState::default());
 
             let show = MenuItem::with_id(app, "show", "Open Lowdy", true, None::<&str>)?;
             let tile = MenuItem::with_id(app, "tile", "Arrange Roblox windows", true, None::<&str>)?;
@@ -64,6 +67,7 @@ pub fn run() {
             tray.build(app)?;
 
             sessions::start_watchdog(app.handle().clone());
+            updater::start(app.handle().clone());
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -133,6 +137,8 @@ pub fn run() {
             commands::open_payouts,
             commands::test_notification,
             commands::clear_browser_session,
+            updater::check_update,
+            updater::install_update,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Lowdy");

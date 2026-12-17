@@ -26,6 +26,7 @@ pub struct AppState {
     pub launch_lock: tokio::sync::Mutex<()>,
     pub multi: Mutex<Option<MultiInstance>>,
     pub minimize_to_tray: AtomicBool,
+    pub auto_update: AtomicBool,
     pub cancel_queue: AtomicBool,
 }
 
@@ -40,6 +41,7 @@ impl AppState {
             launch_lock: tokio::sync::Mutex::new(()),
             multi: Mutex::new(None),
             minimize_to_tray: AtomicBool::new(false),
+            auto_update: AtomicBool::new(false),
             cancel_queue: AtomicBool::new(false),
         }
     }

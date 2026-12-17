@@ -90,6 +90,40 @@ function statusOf(a) {
   return { key: 'offline', label: a.lastLaunched ? `Played ${ago(a.lastLaunched)}` : 'Offline' };
 }
 
+// ================================================================== updates
+
+function renderUpdate() {
+  const el = $('#update');
+  const u = S.update;
+  if (!u || (S.updateDismissed && !S.updating)) { el.hidden = true; return; }
+  el.hidden = false;
+  if (S.updating) {
+    const p = S.updateProgress;
+    const pct = p?.total ? Math.min(100, Math.round((p.downloaded / p.total) * 100)) : null;
+    el.innerHTML = `${icon('download')}<div class="grow"><b>Updating to Lowdy ${esc(u.version)}…</b>
+      <p class="muted small">${pct === null ? 'Downloading' : `Downloading ${pct}%`}. Lowdy restarts by itself when it's done.</p>
+      <div class="update-bar"><i style="width:${pct ?? 8}%"></i></div></div>`;
+    return;
+  }
+  el.innerHTML = `${icon('download')}<div class="grow"><b>Lowdy ${esc(u.version)} is ready</b>
+    <p class="muted small">You have ${esc(u.current)}. Roblox clients that are open keep running while Lowdy restarts.</p></div>
+    <button class="btn ghost sm" data-act="dismiss-update">Later</button>
+    <button class="btn primary sm" data-act="install-update">Restart &amp; update</button>`;
+}
+
+async function installUpdate() {
+  if (S.updating) return;
+  S.updating = true;
+  renderUpdate();
+  try {
+    await api('install_update');
+  } catch (e) {
+    S.updating = false;
+    renderUpdate();
+    toast(errText(e), 'error', 7000);
+  }
+}
+
 // ================================================================== toasts & modals
 
 function toast(msg, kind = 'info', ms = 3800) {
@@ -814,6 +848,9 @@ function viewSettings() {
       <div class="brand big">${icon('logo')}<span>Lowdy</span></div>
       <p class="muted small">Version ${esc(S.snap.version)}. Not affiliated with or endorsed by Roblox Corporation.
       Your .ROBLOSECURITY cookies are full logins: Lowdy keeps them encrypted on this PC and only sends them to roblox.com. Never share them or paste them into tools you don't trust.</p>
+      ${sw('autoUpdate', 'Install updates automatically', "Lowdy checks for new versions on start and every few hours. When this is on, updates install by themselves while no Roblox clients are running. When it's off, you get a banner and choose when.")}
+      <div class="set-row"><div><b>Updates</b><p class="muted small">${S.update ? `Lowdy ${esc(S.update.version)} is available.` : 'Check GitHub for a newer version now.'}</p></div>
+        <button class="btn ghost sm" data-act="${S.update ? 'install-update' : 'check-update'}">${icon('download')} ${S.update ? 'Restart & update' : 'Check for updates'}</button></div>
       <p class="muted small">Shortcuts: <kbd>Ctrl</kbd>+<kbd>K</kbd> command palette · <kbd>Ctrl</kbd>+<kbd>A</kbd> select all · <kbd>Ctrl</kbd>+<kbd>F</kbd> search · <kbd>Esc</kbd> clear selection</p>
     </section>
   </div>`;
@@ -1334,6 +1371,14 @@ const actions = {
   'import-backup': () => backupDialog(true),
   'density-comfortable': () => saveSettings({ density: 'comfortable' }).then(renderContent),
   'density-compact': () => saveSettings({ density: 'compact' }).then(renderContent),
+  'check-update': async () => {
+    if (isDemo) return toast('Updates are checked in the Lowdy app. This is a browser preview.');
+    const u = await run(() => api('check_update'));
+    if (u === null) toast(`You're on the latest version (${S.snap?.version || ''}).`, 'success');
+    if (S.view === 'settings') renderContent();
+  },
+  'install-update': () => installUpdate(),
+  'dismiss-update': () => { S.updateDismissed = true; renderUpdate(); },
   'test-notif': () => run(() => api('test_notification'), 'Test sent to enabled channels'),
 };
 
@@ -1522,6 +1567,8 @@ function bindEvents() {
     if (S.view === 'activity') renderContent();
   });
   listen('data-changed', refetchSoon);
+  listen('update-available', (u) => { S.update = u; renderUpdate(); if (S.view === 'settings' && S.snap) renderContent(); });
+  listen('update-progress', (p) => { S.updateProgress = p; renderUpdate(); });
   listen('vault-locked', () => lockNow());
   listen('tray-action', (a) => {
     if (a === 'lock') lockNow();

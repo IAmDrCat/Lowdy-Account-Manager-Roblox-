@@ -79,7 +79,7 @@ const history = accounts.slice(0, 6).map((a, i) => ({ at: now - i * 37 * min, ac
 let settings = {
   multiRoblox: true, launchDelaySecs: 8, renameWindows: true, lowPriority: false, autoRejoin: true, rejoinOnDisconnect: true,
   rejoinAfterMinutes: 3, autoLockMinutes: 0, minimizeToTray: false, presenceIntervalSecs: 45, accent: '#e5396b', theme: 'raspberry', density: 'comfortable', view: 'grid', lastTarget: '',
-  notifications: true, discordWebhook: '', discordEnabled: false,
+  notifications: true, discordWebhook: '', discordEnabled: false, autoUpdate: true,
 };
 let presets = [
   { id: 'p1', name: 'Farm squad → Blox Fruits', accountIds: ['a2', 'a3', 'a4', 'a5'], target: bf, targetLabel: 'Blox Fruits', tile: true },
