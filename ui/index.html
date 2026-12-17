@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Lowdy</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body class="locked">
+  <div id="lock"></div>
+
+  <div id="app">
+    <aside id="sidebar"></aside>
+
+    <main id="main">
+      <header class="topbar">
+        <div id="view-title"></div>
+        <div class="top-tools">
+          <div class="search">
+            <svg class="i" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+            <input id="search" placeholder="Search accounts, tags, notes…" autocomplete="off" spellcheck="false">
+          </div>
+          <button id="palette-btn" class="btn ghost sm" title="Command palette (Ctrl+K)"><kbd>Ctrl</kbd><kbd>K</kbd></button>
+          <div class="add-wrap">
+            <button id="add-btn" class="btn primary">
+              <svg class="i" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
+              Add account
+            </button>
+            <div id="add-menu" class="menu">
+              <button data-act="add-browser"><b>Log in with Roblox</b><span>Password, 2FA, security key, passkey or phone-QR</span></button>
+              <button data-act="add-login"><b>Username &amp; password</b><span>Sign in directly, optionally saved</span></button>
+              <button data-act="add-cookie"><b>Paste a cookie</b><span>Add one account by .ROBLOSECURITY</span></button>
+              <button data-act="import-cookies"><b>Import cookies</b><span>Paste many at once</span></button>
+              <button data-act="import-ram"><b>Import from RAM</b><span>ic3w0lf's AccountData.json</span></button>
+            </div>
+          </div>
+        </div>
+      </header>
+
+      <form id="target-form" class="target-bar" autocomplete="off">
+        <div id="target-chip" class="target-chip"></div>
+        <div class="target-text">
+          <span class="target-kicker">Destination</span>
+          <span id="target-label" class="muted">No game selected</span>
+        </div>
+        <input id="target-input" class="target-input" placeholder="Game link, place ID, private server link, share link or @username" spellcheck="false">
+        <input id="job-input" class="job-input" placeholder="Server ID (optional)" spellcheck="false">
+        <button id="follow-btn" class="btn ghost" type="button" title="Join whatever server a user is in — keeps your game selected">
+          <svg class="i" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="8" r="4"/><path d="M4 21c.8-4 4-6.5 8-6.5s7.2 2.5 8 6.5"/></svg>
+          Join user
+        </button>
+        <button id="launch-btn" class="btn primary launch" type="button" disabled>Launch</button>
+      </form>
+
+      <section id="content"></section>
+    </main>
+
+    <aside id="drawer"></aside>
+  </div>
+
+  <div id="bulk" class="bulk"></div>
+  <div id="toasts"></div>
+  <div id="modal-root"></div>
+  <div id="palette"></div>
+
+  <script type="module" src="app.js"></script>
+</body>
+</html>

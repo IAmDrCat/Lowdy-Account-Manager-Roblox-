@@ -1,0 +1,1321 @@
+use crate::error::{fail, now_ms, AppError, Res};
+use crate::launcher::{self, Target};
+use crate::platform;
+use crate::roblox::{AuthUser, GameDetails, Presence, ServerPage};
+use crate::sessions::{self, SessionStatus, SessionsPayload};
+use crate::state::{AppState, LogLine};
+use crate::extras;
+use crate::vault::{self, Account, AccountMeta, Folder, Game, HistoryEntry, Preset, Settings, VaultData, VaultStatus};
+use futures::stream::{self, StreamExt};
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+use tauri::webview::Cookie;
+use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder};
+use tauri_plugin_dialog::DialogExt;
+
+type St<'a> = State<'a, AppState>;
+
+async fn blocking<T: Send + 'static>(app: &AppHandle, f: impl FnOnce(&AppState) -> Res<T> + Send + 'static) -> Res<T> {
+    let app = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let st = app.state::<AppState>();
+        f(&st)
+    })
+    .await
+    .map_err(|e| AppError::Msg(e.to_string()))?
+}
+
+fn changed(app: &AppHandle) {
+    let _ = app.emit("data-changed", ());
+}
+
+fn apply_runtime_settings(st: &AppState, s: &Settings) {
+    st.minimize_to_tray.store(s.minimize_to_tray, Ordering::SeqCst);
+    if s.multi_roblox {
+        let _ = st.ensure_multi();
+    } else {
+        st.disable_multi();
+    }
+}
+
+// ================================================================== vault
+
+#[tauri::command]
+pub fn vault_status(st: St) -> VaultStatus {
+    st.vault.lock().unwrap().status()
+}
+
+#[tauri::command]
+pub async fn vault_create(app: AppHandle, password: Option<String>) -> Res<VaultStatus> {
+    blocking(&app, move |st| {
+        let mut v = st.vault.lock().unwrap();
+        v.create(password.as_deref())?;
+        let s = v.data()?.settings.clone();
+        drop(v);
+        apply_runtime_settings(st, &s);
+        Ok(st.vault.lock().unwrap().status())
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn vault_unlock(app: AppHandle, password: Option<String>) -> Res<VaultStatus> {
+    let status = blocking(&app, move |st| {
+        let mut v = st.vault.lock().unwrap();
+        v.unlock(password.as_deref())?;
+        let s = v.data()?.settings.clone();
+        drop(v);
+        apply_runtime_settings(st, &s);
+        Ok(st.vault.lock().unwrap().status())
+    })
+    .await?;
+    let app2 = app.clone();
+    tauri::async_runtime::spawn(async move { sessions::presence_sweep(app2).await });
+    Ok(status)
+}
+
+/// Delete the vault and start fresh. Used when a Windows-account vault can't be
+/// decrypted on this PC (DPAPI failure) and there's no backup to restore.
+#[tauri::command]
+pub fn reset_vault(app: AppHandle, st: St) -> Res<VaultStatus> {
+    let mut v = st.vault.lock().unwrap();
+    v.reset()?;
+    let status = v.status();
+    drop(v);
+    st.presence.lock().unwrap().clear();
+    st.sessions.lock().unwrap().clear();
+    st.log(&app, "info", "Vault reset. Starting fresh.");
+    Ok(status)
+}
+
+#[tauri::command]
+pub fn vault_lock(app: AppHandle, st: St) -> VaultStatus {
+    st.vault.lock().unwrap().lock();
+    st.presence.lock().unwrap().clear();
+    st.log(&app, "info", "Vault locked.");
+    st.vault.lock().unwrap().status()
+}
+
+#[tauri::command]
+pub async fn vault_change_password(app: AppHandle, current: Option<String>, new_password: Option<String>) -> Res<VaultStatus> {
+    blocking(&app, move |st| {
+        let mut v = st.vault.lock().unwrap();
+        if !v.verify_password(current.as_deref().unwrap_or(""))? {
+            return fail("Your current master password is wrong.");
+        }
+        v.change_password(new_password.as_deref())?;
+        Ok(v.status())
+    })
+    .await
+}
+
+// ================================================================== snapshot
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Snapshot {
+    accounts: Vec<AccountMeta>,
+    folders: Vec<Folder>,
+    games: Vec<Game>,
+    settings: Settings,
+    history: Vec<HistoryEntry>,
+    logs: Vec<LogLine>,
+    sessions: SessionsPayload,
+    presence: HashMap<String, Presence>,
+    presets: Vec<Preset>,
+    version: String,
+}
+
+#[tauri::command]
+pub fn get_snapshot(app: AppHandle, st: St) -> Res<Snapshot> {
+    let (accounts, folders, games, settings, history, presets) = st.read(|d: &VaultData| {
+        let mut accounts: Vec<AccountMeta> = d.accounts.iter().map(|a| a.meta.clone()).collect();
+        accounts.sort_by_key(|a| a.order);
+        Ok((accounts, d.folders.clone(), d.games.clone(), d.settings.clone(), d.history.clone(), d.presets.clone()))
+    })?;
+    Ok(Snapshot {
+        accounts,
+        folders,
+        games,
+        settings,
+        history,
+        logs: st.logs.lock().unwrap().iter().cloned().collect(),
+        sessions: sessions::payload(&st),
+        presence: st.presence.lock().unwrap().clone(),
+        presets,
+        version: app.package_info().version.to_string(),
+    })
+}
+
+// ================================================================== accounts
+
+fn clean_cookie(raw: &str) -> String {
+    let s = raw.trim().trim_matches(|c| c == '"' || c == '\'' || c == ';').trim();
+    let s = s.strip_prefix(".ROBLOSECURITY=").unwrap_or(s);
+    s.split(';').next().unwrap_or("").trim().to_string()
+}
+
+#[derive(Default)]
+struct Extras {
+    alias: String,
+    notes: String,
+    folder_name: Option<String>,
+}
+
+/// Insert or update an account by Roblox user id. Returns (meta, was_new).
+fn upsert(st: &AppState, cookie: &str, user: &AuthUser, extras: Extras) -> Res<(AccountMeta, bool)> {
+    st.write(|d| {
+        let folder_id = match extras.folder_name.filter(|f| !f.trim().is_empty() && f != "Default") {
+            Some(name) => Some(match d.folders.iter().find(|f| f.name.eq_ignore_ascii_case(&name)) {
+                Some(f) => f.id.clone(),
+                None => {
+                    let f = Folder {
+                        id: uuid::Uuid::new_v4().to_string(),
+                        name,
+                        color: "#7c5cff".into(),
+                        order: d.folders.len() as i64,
+                    };
+                    let id = f.id.clone();
+                    d.folders.push(f);
+                    id
+                }
+            }),
+            None => None,
+        };
+        if let Some(a) = d.accounts.iter_mut().find(|a| a.meta.user_id == user.id) {
+            a.cookie = cookie.to_string();
+            a.meta.username = user.name.clone();
+            a.meta.display_name = user.display_name.clone();
+            a.meta.session_ok = Some(true);
+            a.meta.last_checked = Some(now_ms());
+            return Ok((a.meta.clone(), false));
+        }
+        let order = d.accounts.iter().map(|a| a.meta.order).max().unwrap_or(0) + 1;
+        let meta = AccountMeta {
+            id: uuid::Uuid::new_v4().to_string(),
+            user_id: user.id,
+            username: user.name.clone(),
+            display_name: user.display_name.clone(),
+            alias: extras.alias,
+            notes: extras.notes,
+            folder: folder_id,
+            added_at: now_ms(),
+            last_checked: Some(now_ms()),
+            session_ok: Some(true),
+            order,
+            ..Default::default()
+        };
+        d.accounts.push(Account { meta: meta.clone(), cookie: cookie.to_string(), login: None, totp_secret: None });
+        Ok((meta, true))
+    })
+}
+
+/// Best-effort: fill in Robux, Premium and avatar for one account.
+async fn enrich(st: &AppState, id: &str) {
+    enrich_app(None, st, id).await
+}
+
+/// Refresh Robux / Premium / avatar. When an `AppHandle` is given, a large
+/// Robux change fires a notification.
+async fn enrich_app(app: Option<&AppHandle>, st: &AppState, id: &str) {
+    let Ok((cookie, meta)) = st.secret(id) else { return };
+    let robux = st.rbx.robux(&cookie, meta.user_id).await.ok();
+    let premium = st.rbx.premium(&cookie, meta.user_id).await.ok();
+    let avatar = st.rbx.headshots(&[meta.user_id]).await.ok().and_then(|m| m.get(&meta.user_id).cloned());
+    let alert = st.write(|d| {
+        let a = d.account_mut(id)?;
+        let mut delta = None;
+        if let Some(r) = robux {
+            let prev = a.meta.robux;
+            a.meta.robux = Some(r);
+            let last = a.meta.robux_history.last().map(|p| p[1]);
+            if last != Some(r) {
+                a.meta.robux_history.push([now_ms() as i64, r]);
+                if a.meta.robux_history.len() > 200 {
+                    let drop = a.meta.robux_history.len() - 200;
+                    a.meta.robux_history.drain(0..drop);
+                }
+            }
+            if let Some(p) = prev {
+                let d = r - p;
+                if d.abs() >= 100 {
+                    delta = Some((a.meta.label(), d, r));
+                }
+            }
+        }
+        if premium.is_some() {
+            a.meta.premium = premium;
+        }
+        if avatar.is_some() {
+            a.meta.avatar_url = avatar;
+        }
+        Ok(delta)
+    })
+    .unwrap_or(None);
+
+    if let (Some(app), Some((label, d, total))) = (app, alert) {
+        let sign = if d > 0 { "+" } else { "" };
+        extras::event(app, "Robux changed", &format!("{label}: {sign}{d} R$ (now {total})"));
+    }
+}
+
+async fn add_by_cookie(app: &AppHandle, cookie: &str, extras: Extras) -> Res<(AccountMeta, bool)> {
+    let st = app.state::<AppState>();
+    let cookie = clean_cookie(cookie);
+    if cookie.len() < 100 {
+        return fail("That doesn't look like a .ROBLOSECURITY cookie.");
+    }
+    let user = st.rbx.authenticated(&cookie).await?;
+    let (meta, added) = upsert(&st, &cookie, &user, extras)?;
+    enrich(&st, &meta.id).await;
+    let meta = st.read(|d| Ok(d.account(&meta.id)?.meta.clone()))?;
+    st.log(app, "info", format!("{} {}.", if added { "Added" } else { "Updated login for" }, meta.username));
+    Ok((meta, added))
+}
+
+#[tauri::command]
+pub async fn add_account_cookie(app: AppHandle, cookie: String) -> Res<AccountMeta> {
+    let (meta, _) = add_by_cookie(&app, &cookie, Extras::default()).await?;
+    changed(&app);
+    Ok(meta)
+}
+
+/// Save credentials on an account by Roblox user id (vault-only).
+fn store_creds(st: &AppState, user_id: u64, creds: Option<crate::vault::LoginCreds>) -> Res<()> {
+    st.write(|d| {
+        if let Some(a) = d.accounts.iter_mut().find(|a| a.meta.user_id == user_id) {
+            a.meta.has_login = creds.is_some();
+            a.login = creds;
+        }
+        Ok(())
+    })
+}
+
+/// Open a private Roblox login window and wait for a sign-in to complete,
+/// then capture the resulting session. When `prefill` is given, the username
+/// and password are typed into the form and submitted, after which the person
+/// finishes anything Roblox asks for — a 2-step code or the human-check
+/// captcha. Lowdy only reads the cookie once Roblox itself has signed in.
+/// Poll the login window's cookie jar until the person has signed in.
+async fn wait_for_cookie(app: &AppHandle, label: &str) -> Res<String> {
+    let site: tauri::Url = "https://www.roblox.com".parse().unwrap();
+    let deadline = now_ms() + 20 * 60_000;
+    loop {
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        let Some(win) = app.get_webview_window(label) else {
+            return fail("Login window was closed.");
+        };
+        if now_ms() > deadline {
+            let _ = win.close();
+            return fail("Login timed out.");
+        }
+        let w2 = win.clone();
+        let site2 = site.clone();
+        // Reading cookies may block, so do it off the async runtime.
+        let found = tauri::async_runtime::spawn_blocking(move || {
+            w2.cookies_for_url(site2)
+                .ok()
+                .and_then(|cs| cs.into_iter().find(|c| c.name() == ".ROBLOSECURITY").map(|c| c.value().to_string()))
+        })
+        .await
+        .ok()
+        .flatten();
+        if let Some(cookie) = found.filter(|c| c.len() > 50) {
+            return Ok(cookie);
+        }
+    }
+}
+
+/// Open a Roblox sign-in window that supports every login method the real site
+/// offers — password, email/2-step codes, authenticator, and **security keys,
+/// passkeys and the phone-QR (WebAuthn) sign-in**. The person completes it by
+/// hand (tapping their key or approving on their phone); Lowdy only reads the
+/// resulting session cookie once Roblox has signed them in.
+///
+/// Each sign-in gets its own throwaway browser profile: isolated from other
+/// accounts, but persistent enough during the ceremony for WebAuthn, platform
+/// passkeys and "trust this device" to work (plain incognito can break those).
+async fn capture_login(app: &AppHandle, prefill: Option<(String, String)>) -> Res<String> {
+    if !app.state::<AppState>().unlocked() {
+        return Err(AppError::Locked);
+    }
+    let label = format!("login-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
+    let profile = app.path().app_data_dir()?.join("tmp-login").join(uuid::Uuid::new_v4().to_string());
+    let _ = std::fs::create_dir_all(&profile);
+    let url: tauri::Url = "https://www.roblox.com/login".parse().unwrap();
+    let win = WebviewWindowBuilder::new(app, &label, WebviewUrl::External(url))
+        .title("Sign in to Roblox · Lowdy")
+        .inner_size(560.0, 880.0)
+        .center()
+        .data_directory(profile.clone())
+        .on_navigation(|u| {
+            // WebAuthn security-key / passkey / phone-QR flows are handled by the
+            // OS and don't navigate away, so keeping this to Roblox is safe.
+            u.scheme() == "about" || u.host_str().map(|h| h == "roblox.com" || h.ends_with(".roblox.com")).unwrap_or(false)
+        })
+        .build()?;
+
+    // Pre-fill the username/password form when we have them, then leave every
+    // verification step (2FA, security key, passkey, QR, captcha) to the person.
+    if let Some((user, pass)) = prefill {
+        let u = serde_json::to_string(&user).unwrap_or_default();
+        let p = serde_json::to_string(&pass).unwrap_or_default();
+        let js = format!(
+            r#"(function(){{var U={u},P={p},n=0;var t=setInterval(function(){{
+              var u=document.querySelector('#login-username'),p=document.querySelector('#login-password'),b=document.querySelector('#login-button');
+              if(u&&p){{var set=Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype,'value').set;
+                set.call(u,U);u.dispatchEvent(new Event('input',{{bubbles:true}}));
+                set.call(p,P);p.dispatchEvent(new Event('input',{{bubbles:true}}));
+                clearInterval(t);setTimeout(function(){{if(b&&!b.disabled)b.click();}},150);}}
+              if(++n>40)clearInterval(t);}},400);}})();"#
+        );
+        let _ = win.eval(&js);
+    }
+
+    let result = wait_for_cookie(app, &label).await;
+    if let Some(w) = app.get_webview_window(&label) {
+        let _ = w.close();
+    }
+    // Clean up the throwaway profile once the webview has released it.
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let _ = std::fs::remove_dir_all(&profile);
+    });
+    result
+}
+
+#[tauri::command]
+pub async fn add_account_browser(app: AppHandle) -> Res<AccountMeta> {
+    let cookie = capture_login(&app, None).await?;
+    let (meta, _) = add_by_cookie(&app, &cookie, Extras::default()).await?;
+    changed(&app);
+    Ok(meta)
+}
+
+/// Add an account with a username and password. Credentials go only to
+/// Roblox's own login endpoint. On a straight sign-in the session is saved
+/// directly; if Roblox requires 2-step verification or a human-check captcha,
+/// a Roblox login window opens pre-filled so the person completes that step.
+/// With `remember`, the credentials are kept in the encrypted vault so Lowdy
+/// can sign in again when the cookie later expires.
+#[tauri::command]
+pub async fn add_account_login(app: AppHandle, username: String, password: String, remember: bool) -> Res<AccountMeta> {
+    let st = app.state::<AppState>();
+    if !st.unlocked() {
+        return Err(AppError::Locked);
+    }
+    let username = username.trim().to_string();
+    if username.is_empty() || password.is_empty() {
+        return fail("Enter both a username and a password.");
+    }
+    let creds = || crate::vault::LoginCreds { username: username.clone(), password: password.clone() };
+
+    // Fast path: Roblox signs us straight in with no challenge.
+    let cookie = match st.rbx.login(&username, &password).await {
+        Ok(Some(c)) => c,
+        Ok(None) => {
+            // 2-step or captcha: let the person finish in a real Roblox window.
+            st.log(&app, "info", format!("Roblox needs a verification step for {username}. Finish it in the window that opened."));
+            capture_login(&app, Some((username.clone(), password.clone()))).await?
+        }
+        Err(e) => return Err(e),
+    };
+
+    let user = st.rbx.authenticated(&cookie).await?;
+    let (meta, added) = upsert(&st, &cookie, &user, Extras::default())?;
+    store_creds(&st, user.id, if remember { Some(creds()) } else { None })?;
+    enrich(&st, &meta.id).await;
+    let meta = st.read(|d| Ok(d.account(&meta.id)?.meta.clone()))?;
+    st.log(&app, "info", format!("{} {} via password.", if added { "Added" } else { "Signed in" }, meta.username));
+    changed(&app);
+    Ok(meta)
+}
+
+/// Re-sign-in an account that has saved credentials (e.g. after its cookie
+/// expired). Falls back to a pre-filled Roblox window if a challenge appears.
+#[tauri::command]
+pub async fn relogin_account(app: AppHandle, id: String) -> Res<()> {
+    let st = app.state::<AppState>();
+    let creds = st.read(|d| Ok(d.account(&id)?.login.clone()))?;
+    let Some(creds) = creds else {
+        return fail("This account has no saved password. Use \"Log in again\" to sign in through Roblox.");
+    };
+    let cookie = match st.rbx.login(&creds.username, &creds.password).await {
+        Ok(Some(c)) => c,
+        Ok(None) => capture_login(&app, Some((creds.username.clone(), creds.password.clone()))).await?,
+        Err(e) => return Err(e),
+    };
+    let user = st.rbx.authenticated(&cookie).await?;
+    st.write(|d| {
+        let a = d.account_mut(&id)?;
+        a.cookie = cookie;
+        a.meta.session_ok = Some(true);
+        a.meta.username = user.name.clone();
+        Ok(())
+    })?;
+    enrich(&st, &id).await;
+    st.log(&app, "info", format!("Signed {} back in.", user.name));
+    changed(&app);
+    Ok(())
+}
+
+/// Forget an account's saved password (keeps the account and its session).
+#[tauri::command]
+pub fn forget_login(app: AppHandle, id: String) -> Res<()> {
+    let st = app.state::<AppState>();
+    let uid = st.read(|d| Ok(d.account(&id)?.meta.user_id))?;
+    store_creds(&st, uid, None)?;
+    changed(&app);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn open_account_browser(app: AppHandle, id: String) -> Res<()> {
+    let st = app.state::<AppState>();
+    let (cookie, meta) = st.secret(&id)?;
+    let label = format!("browser-{}", id.replace('-', ""));
+    if let Some(w) = app.get_webview_window(&label) {
+        let _ = w.set_focus();
+        return Ok(());
+    }
+    // A persistent, per-account profile so each account keeps its own logged-in
+    // session and they don't clobber each other.
+    let dir = app.path().app_data_dir()?.join("browser").join(&id);
+    let _ = std::fs::create_dir_all(&dir);
+
+    // Start on a real Roblox page (logged out) so WebView2 initializes its core
+    // and warms the profile's cookie store for roblox.com before we inject.
+    let start: tauri::Url = "https://www.roblox.com/login".parse().unwrap();
+    let _win = WebviewWindowBuilder::new(&app, &label, WebviewUrl::External(start))
+        .title(format!("{} · Roblox (Lowdy)", meta.label()))
+        .inner_size(1200.0, 820.0)
+        .center()
+        .data_directory(dir)
+        .build()?;
+
+    // Inject the session cookie on the UI thread, retrying until WebView2's core
+    // is ready and the cookie is actually present in the jar, then load /home.
+    let app2 = app.clone();
+    let label_report = meta.label();
+    tauri::async_runtime::spawn(async move {
+        let home: tauri::Url = "https://www.roblox.com/home".parse().unwrap();
+        let site: tauri::Url = "https://www.roblox.com".parse().unwrap();
+        let mut injected = false;
+        for _ in 0..24 {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let Some(win) = app2.get_webview_window(&label) else { return };
+
+            let w_set = win.clone();
+            let cookie_val = cookie.clone();
+            let _ = app2.run_on_main_thread(move || {
+                // www-host cookie and apex-domain cookie, to cover how WebView2
+                // matches the leading-dot domain.
+                for domain in [".roblox.com", "www.roblox.com"] {
+                    let c = Cookie::build((".ROBLOSECURITY".to_string(), cookie_val.clone()))
+                        .domain(domain)
+                        .path("/")
+                        .secure(true)
+                        .http_only(true)
+                        .same_site(tauri::webview::cookie::SameSite::None)
+                        .max_age(tauri::webview::cookie::time::Duration::days(365))
+                        .build();
+                    let _ = w_set.set_cookie(c);
+                }
+            });
+            tokio::time::sleep(Duration::from_millis(250)).await;
+
+            let w_chk = win.clone();
+            let site2 = site.clone();
+            let present = tauri::async_runtime::spawn_blocking(move || {
+                w_chk.cookies_for_url(site2).map(|cs| cs.iter().any(|c| c.name() == ".ROBLOSECURITY")).unwrap_or(false)
+            })
+            .await
+            .unwrap_or(false);
+
+            if present {
+                injected = true;
+                let w_go = win.clone();
+                let home2 = home.clone();
+                let _ = app2.run_on_main_thread(move || {
+                    let _ = w_go.navigate(home2);
+                });
+                break;
+            }
+        }
+        let st = app2.state::<AppState>();
+        if injected {
+            st.log(&app2, "info", format!("Opened browser for {label_report} (session injected)."));
+        } else {
+            st.log(&app2, "error", format!("Couldn't inject the session cookie into the browser for {label_report}. The window is on the Roblox login page; please tell Lowdy's developer."));
+        }
+    });
+    Ok(())
+}
+
+#[derive(Serialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportReport {
+    added: usize,
+    updated: usize,
+    failed: Vec<String>,
+}
+
+async fn import_many(app: &AppHandle, items: Vec<(String, Extras)>) -> ImportReport {
+    let results: Vec<Res<(AccountMeta, bool)>> = stream::iter(items)
+        .map(|(cookie, extras)| {
+            let app = app.clone();
+            async move { add_by_cookie(&app, &cookie, extras).await }
+        })
+        .buffer_unordered(3)
+        .collect()
+        .await;
+    let mut r = ImportReport::default();
+    for res in results {
+        match res {
+            Ok((_, true)) => r.added += 1,
+            Ok((_, false)) => r.updated += 1,
+            Err(e) => r.failed.push(e.to_string()),
+        }
+    }
+    changed(app);
+    r
+}
+
+#[tauri::command]
+pub async fn import_cookies(app: AppHandle, text: String) -> Res<ImportReport> {
+    let re = Regex::new(r#"_\|WARNING:-DO-NOT-SHARE-THIS\.[^\s"';,]+"#).unwrap();
+    let mut cookies: Vec<String> = re.find_iter(&text).map(|m| m.as_str().to_string()).collect();
+    cookies.dedup();
+    if cookies.is_empty() {
+        return fail("No .ROBLOSECURITY cookies found in that text.");
+    }
+    Ok(import_many(&app, cookies.into_iter().map(|c| (c, Extras::default())).collect()).await)
+}
+
+/// The fixed DPAPI entropy the original Roblox Account Manager uses for AccountData.json.
+const RAM_ENTROPY: &[u8] = b"ROBLOX ACCOUNT MANAGER | :) | BROUGHT TO YOU BUY ic3w0lf";
+
+#[tauri::command]
+pub async fn import_ram(app: AppHandle) -> Res<Option<ImportReport>> {
+    let Some(path) = pick_file(&app, "Roblox Account Manager data", &["json"]).await? else {
+        return Ok(None);
+    };
+    let bytes = std::fs::read(&path)?;
+    let json: serde_json::Value = match serde_json::from_slice(&bytes) {
+        Ok(v) => v,
+        Err(_) => {
+            let plain = platform::unprotect(&bytes, RAM_ENTROPY).map_err(|_| {
+                AppError::Msg("Lowdy couldn't open that file. If it's locked with a password in Roblox Account Manager, remove the password there first, then import again.".into())
+            })?;
+            serde_json::from_slice(&plain)?
+        }
+    };
+    let list = json.as_array().cloned().unwrap_or_default();
+    let items: Vec<(String, Extras)> = list
+        .iter()
+        .filter_map(|a| {
+            let cookie = a["SecurityToken"].as_str()?.to_string();
+            Some((
+                cookie,
+                Extras {
+                    alias: a["Alias"].as_str().unwrap_or("").to_string(),
+                    notes: a["Description"].as_str().unwrap_or("").to_string(),
+                    folder_name: a["Group"].as_str().map(String::from),
+                },
+            ))
+        })
+        .collect();
+    if items.is_empty() {
+        return fail("No accounts found in that file.");
+    }
+    Ok(Some(import_many(&app, items).await))
+}
+
+#[tauri::command]
+pub async fn refresh_accounts(app: AppHandle, ids: Option<Vec<String>>) -> Res<()> {
+    let st = app.state::<AppState>();
+    let targets: Vec<(String, String)> = st.read(|d| {
+        Ok(d.accounts
+            .iter()
+            .filter(|a| ids.as_ref().map(|ids| ids.contains(&a.meta.id)).unwrap_or(true))
+            .map(|a| (a.meta.id.clone(), a.cookie.clone()))
+            .collect())
+    })?;
+    let results: Vec<(String, Res<AuthUser>)> = stream::iter(targets)
+        .map(|(id, cookie)| {
+            let app = app.clone();
+            async move {
+                let st = app.state::<AppState>();
+                (id, st.rbx.authenticated(&cookie).await)
+            }
+        })
+        .buffer_unordered(4)
+        .collect()
+        .await;
+    let mut ok_ids = Vec::new();
+    let mut expired = 0;
+    st.write(|d| {
+        for (id, r) in &results {
+            if let Ok(a) = d.account_mut(id) {
+                a.meta.last_checked = Some(now_ms());
+                match r {
+                    Ok(u) => {
+                        a.meta.session_ok = Some(true);
+                        a.meta.username = u.name.clone();
+                        a.meta.display_name = u.display_name.clone();
+                        ok_ids.push(id.clone());
+                    }
+                    Err(AppError::SessionExpired) => {
+                        a.meta.session_ok = Some(false);
+                        expired += 1;
+                    }
+                    Err(_) => {}
+                }
+            }
+        }
+        Ok(())
+    })?;
+    stream::iter(ok_ids)
+        .for_each_concurrent(4, |id| {
+            let app = app.clone();
+            async move { enrich_app(Some(&app), &app.state::<AppState>(), &id).await }
+        })
+        .await;
+    if expired > 0 {
+        st.log(&app, "warn", format!("{expired} account session(s) have expired. Log in to them again."));
+    }
+    changed(&app);
+    Ok(())
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+pub struct AccountPatch {
+    alias: Option<String>,
+    notes: Option<String>,
+    /// "" clears the folder
+    folder: Option<String>,
+    tags: Option<Vec<String>>,
+    add_tags: Option<Vec<String>>,
+    remove_tags: Option<Vec<String>>,
+    /// "" clears the color
+    color: Option<String>,
+    favorite: Option<bool>,
+    auto_rejoin: Option<bool>,
+}
+
+#[tauri::command]
+pub fn update_accounts(app: AppHandle, st: St, ids: Vec<String>, patch: AccountPatch) -> Res<()> {
+    st.write(|d| {
+        for id in &ids {
+            let a = &mut d.account_mut(id)?.meta;
+            if let Some(v) = &patch.alias {
+                a.alias = v.trim().to_string();
+            }
+            if let Some(v) = &patch.notes {
+                a.notes = v.clone();
+            }
+            if let Some(v) = &patch.folder {
+                a.folder = if v.is_empty() { None } else { Some(v.clone()) };
+            }
+            if let Some(v) = &patch.tags {
+                a.tags = v.iter().map(|t| t.trim().to_string()).filter(|t| !t.is_empty()).collect();
+            }
+            if let Some(v) = &patch.add_tags {
+                for t in v {
+                    let t = t.trim().to_string();
+                    if !t.is_empty() && !a.tags.contains(&t) {
+                        a.tags.push(t);
+                    }
+                }
+            }
+            if let Some(v) = &patch.remove_tags {
+                a.tags.retain(|t| !v.contains(t));
+            }
+            if let Some(v) = &patch.color {
+                a.color = if v.is_empty() { None } else { Some(v.clone()) };
+            }
+            if let Some(v) = patch.favorite {
+                a.favorite = v;
+            }
+            if let Some(v) = patch.auto_rejoin {
+                a.auto_rejoin = v;
+            }
+        }
+        Ok(())
+    })?;
+    changed(&app);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn reorder_accounts(app: AppHandle, st: St, ids: Vec<String>) -> Res<()> {
+    st.write(|d| {
+        for (i, id) in ids.iter().enumerate() {
+            if let Ok(a) = d.account_mut(id) {
+                a.meta.order = i as i64;
+            }
+        }
+        Ok(())
+    })?;
+    changed(&app);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn remove_accounts(app: AppHandle, st: St, ids: Vec<String>) -> Res<()> {
+    st.write(|d| {
+        d.accounts.retain(|a| !ids.contains(&a.meta.id));
+        Ok(())
+    })?;
+    {
+        let mut s = st.sessions.lock().unwrap();
+        for id in &ids {
+            if s.get(id).map(|x| x.status != SessionStatus::Running).unwrap_or(false) {
+                s.remove(id);
+            }
+        }
+    }
+    st.log(&app, "info", format!("Removed {} account(s).", ids.len()));
+    changed(&app);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn rotate_session(app: AppHandle, id: String) -> Res<()> {
+    let st = app.state::<AppState>();
+    let (cookie, meta) = st.secret(&id)?;
+    let fresh = st.rbx.rotate_cookie(&cookie).await?;
+    st.rbx.authenticated(&fresh).await?;
+    st.write(|d| {
+        let a = d.account_mut(&id)?;
+        a.cookie = fresh;
+        a.meta.session_ok = Some(true);
+        Ok(())
+    })?;
+    st.log(&app, "info", format!("Signed {} out of all other sessions and saved a fresh login.", meta.label()));
+    changed(&app);
+    Ok(())
+}
+
+// ================================================================== folders
+
+#[tauri::command]
+pub fn create_folder(app: AppHandle, st: St, name: String, color: String) -> Res<Folder> {
+    let name = name.trim().to_string();
+    if name.is_empty() {
+        return fail("Give the folder a name.");
+    }
+    let f = st.write(|d| {
+        let f = Folder { id: uuid::Uuid::new_v4().to_string(), name, color, order: d.folders.len() as i64 };
+        d.folders.push(f.clone());
+        Ok(f)
+    })?;
+    changed(&app);
+    Ok(f)
+}
+
+#[tauri::command]
+pub fn update_folder(app: AppHandle, st: St, id: String, name: String, color: String) -> Res<()> {
+    st.write(|d| {
+        let f = d.folders.iter_mut().find(|f| f.id == id).ok_or_else(|| AppError::Msg("Folder not found.".into()))?;
+        if !name.trim().is_empty() {
+            f.name = name.trim().to_string();
+        }
+        f.color = color;
+        Ok(())
+    })?;
+    changed(&app);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn delete_folder(app: AppHandle, st: St, id: String) -> Res<()> {
+    st.write(|d| {
+        d.folders.retain(|f| f.id != id);
+        for a in d.accounts.iter_mut() {
+            if a.meta.folder.as_deref() == Some(&id) {
+                a.meta.folder = None;
+            }
+        }
+        Ok(())
+    })?;
+    changed(&app);
+    Ok(())
+}
+
+// ================================================================== games & servers
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Resolved {
+    target: Target,
+    label: String,
+    game: Option<Game>,
+}
+
+fn game_from(d: &GameDetails, place_id: u64) -> Game {
+    Game {
+        place_id,
+        universe_id: Some(d.universe_id),
+        name: d.name.clone(),
+        creator: d.creator.clone(),
+        icon_url: d.icon_url.clone(),
+        favorite: false,
+        last_played: None,
+        playing: Some(d.playing),
+    }
+}
+
+/// Remember a game in the library (keeps favorite flag).
+fn remember_game(st: &AppState, g: &Game) {
+    let _ = st.write(|d| {
+        match d.games.iter_mut().find(|x| x.place_id == g.place_id) {
+            Some(x) => {
+                x.name = g.name.clone();
+                x.icon_url = g.icon_url.clone();
+                x.creator = g.creator.clone();
+                x.universe_id = g.universe_id;
+                x.playing = g.playing;
+            }
+            None => d.games.push(g.clone()),
+        }
+        Ok(())
+    });
+}
+
+#[tauri::command]
+pub async fn resolve_target(app: AppHandle, input: String, job_id: Option<String>) -> Res<Resolved> {
+    let st = app.state::<AppState>();
+    let mut target = launcher::resolve(&st.rbx, &input, st.any_cookie().as_deref()).await?;
+    if let (Target::Place { job_id: j, .. }, Some(job)) = (&mut target, job_id.filter(|j| !j.trim().is_empty())) {
+        *j = Some(job.trim().to_string());
+    }
+    let mut game = None;
+    if let Some(pid) = target.place_id() {
+        if let Ok(d) = st.rbx.game_for_place(pid).await {
+            let g = game_from(&d, pid);
+            remember_game(&st, &g);
+            game = Some(g);
+        }
+    }
+    let label = match (&target, &game) {
+        (Target::Place { job_id: Some(j), .. }, Some(g)) => format!("{} · server {}", g.name, &j[..j.len().min(8)]),
+        (Target::Place { .. }, Some(g)) => g.name.clone(),
+        (Target::Private { .. }, Some(g)) => format!("{} · private server", g.name),
+        _ => target.describe(),
+    };
+    let _ = st.write(|d| {
+        d.settings.last_target = input.trim().to_string();
+        Ok(())
+    });
+    changed(&app);
+    Ok(Resolved { target, label, game })
+}
+
+/// Resolve a username into a "follow this user" target, without touching the
+/// currently selected game. Used by the dedicated Join-user action.
+#[tauri::command]
+pub async fn resolve_user(st: St<'_>, username: String) -> Res<Resolved> {
+    let name = username.trim().trim_start_matches('@').trim();
+    if name.is_empty() {
+        return fail("Enter a username.");
+    }
+    let (id, real) = st.rbx.user_id_by_name(name).await?;
+    Ok(Resolved {
+        target: Target::Follow { user_id: id, username: Some(real.clone()) },
+        label: format!("Following {real}"),
+        game: None,
+    })
+}
+
+#[tauri::command]
+pub async fn add_game(app: AppHandle, place_id: u64, favorite: bool) -> Res<Game> {
+    let st = app.state::<AppState>();
+    let d = st.rbx.game_for_place(place_id).await?;
+    let mut g = game_from(&d, place_id);
+    remember_game(&st, &g);
+    st.write(|data| {
+        if let Some(x) = data.games.iter_mut().find(|x| x.place_id == place_id) {
+            if favorite {
+                x.favorite = true;
+            }
+            g = x.clone();
+        }
+        Ok(())
+    })?;
+    changed(&app);
+    Ok(g)
+}
+
+#[tauri::command]
+pub fn set_game_favorite(app: AppHandle, st: St, place_id: u64, favorite: bool) -> Res<()> {
+    st.write(|d| {
+        if let Some(g) = d.games.iter_mut().find(|g| g.place_id == place_id) {
+            g.favorite = favorite;
+        }
+        Ok(())
+    })?;
+    changed(&app);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn remove_game(app: AppHandle, st: St, place_id: u64) -> Res<()> {
+    st.write(|d| {
+        d.games.retain(|g| g.place_id != place_id);
+        Ok(())
+    })?;
+    changed(&app);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn search_games(st: St<'_>, query: String) -> Res<Vec<GameDetails>> {
+    if query.trim().len() < 2 {
+        return Ok(vec![]);
+    }
+    st.rbx.search_games(query.trim()).await
+}
+
+#[tauri::command]
+pub async fn list_servers(st: St<'_>, place_id: u64, cursor: Option<String>, descending: bool) -> Res<ServerPage> {
+    st.rbx.servers(place_id, cursor.as_deref(), descending).await
+}
+
+// ================================================================== launching & sessions
+
+#[tauri::command]
+pub fn launch(app: AppHandle, ids: Vec<String>, target: Target, target_label: String) -> Res<usize> {
+    if ids.is_empty() {
+        return fail("Select at least one account to launch.");
+    }
+    sessions::launch_many(app, ids, target, target_label)
+}
+
+#[tauri::command]
+pub fn cancel_launches(app: AppHandle, st: St) {
+    st.cancel_queue.store(true, Ordering::SeqCst);
+    st.sessions.lock().unwrap().retain(|_, s| s.status != SessionStatus::Queued);
+    st.log(&app, "info", "Cancelled queued launches.");
+    sessions::emit_sessions(&app);
+}
+
+#[tauri::command]
+pub fn kill_session(app: AppHandle, st: St, account_id: String) {
+    let pid = {
+        let mut s = st.sessions.lock().unwrap();
+        match s.get_mut(&account_id) {
+            Some(x) => {
+                x.user_closed = true;
+                x.next_rejoin_at = None;
+                if x.status == SessionStatus::Rejoining || x.status == SessionStatus::Queued {
+                    x.status = SessionStatus::Exited;
+                }
+                x.pid
+            }
+            None => None,
+        }
+    };
+    if let Some(pid) = pid {
+        sessions::kill_pid(pid);
+    }
+    sessions::emit_sessions(&app);
+}
+
+#[tauri::command]
+pub fn close_all_roblox(app: AppHandle, st: St) -> usize {
+    st.cancel_queue.store(true, Ordering::SeqCst);
+    {
+        let mut s = st.sessions.lock().unwrap();
+        for x in s.values_mut() {
+            x.user_closed = true;
+            x.next_rejoin_at = None;
+            if x.status != SessionStatus::Running {
+                x.status = SessionStatus::Exited;
+            }
+        }
+    }
+    let n = sessions::kill_all_roblox();
+    st.log(&app, "info", format!("Closed {n} Roblox client(s)."));
+    sessions::emit_sessions(&app);
+    n
+}
+
+#[tauri::command]
+pub fn clear_sessions(app: AppHandle, st: St) {
+    st.sessions
+        .lock()
+        .unwrap()
+        .retain(|_, s| matches!(s.status, SessionStatus::Running | SessionStatus::Launching | SessionStatus::Queued | SessionStatus::Rejoining));
+    sessions::emit_sessions(&app);
+}
+
+#[tauri::command]
+pub fn tile_windows(st: St) -> Res<usize> {
+    let pids: Vec<u32> = st.sessions.lock().unwrap().values().filter_map(|s| s.pid).collect();
+    platform::tile_windows(&pids)
+}
+
+#[tauri::command]
+pub async fn refresh_presence(app: AppHandle) -> Res<()> {
+    sessions::presence_sweep(app).await;
+    Ok(())
+}
+
+#[tauri::command]
+pub fn open_external(url: String) -> Res<()> {
+    let ok = url.starts_with("https://www.roblox.com/") || url.starts_with("https://github.com/");
+    if !ok {
+        return fail("Only Roblox links can be opened.");
+    }
+    open::that_detached(url).map_err(|e| AppError::Msg(e.to_string()))
+}
+
+// ================================================================== settings & backup
+
+#[tauri::command]
+pub fn update_settings(st: St, settings: Settings) -> Res<Settings> {
+    let s = st.write(|d| {
+        d.settings = settings;
+        Ok(d.settings.clone())
+    })?;
+    apply_runtime_settings(&st, &s);
+    Ok(s)
+}
+
+async fn pick_file(app: &AppHandle, name: &'static str, exts: &'static [&'static str]) -> Res<Option<std::path::PathBuf>> {
+    let app = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        app.dialog()
+            .file()
+            .add_filter(name, exts)
+            .blocking_pick_file()
+            .and_then(|p| p.into_path().ok())
+    })
+    .await
+    .map_err(|e| AppError::Msg(e.to_string()))
+}
+
+#[tauri::command]
+pub async fn export_backup(app: AppHandle, password: String) -> Res<Option<String>> {
+    if password.chars().count() < 6 {
+        return fail("Use a backup password of at least 6 characters.");
+    }
+    let app2 = app.clone();
+    let path = tauri::async_runtime::spawn_blocking(move || {
+        app2.dialog()
+            .file()
+            .add_filter("Lowdy backup", &["rdbackup"])
+            .set_file_name("Lowdy backup.rdbackup")
+            .blocking_save_file()
+            .and_then(|p| p.into_path().ok())
+    })
+    .await
+    .map_err(|e| AppError::Msg(e.to_string()))?;
+    let Some(path) = path else { return Ok(None) };
+    let out = blocking(&app, move |st| {
+        let plain = zeroize::Zeroizing::new(st.read(|d| Ok(serde_json::to_vec(d)?))?);
+        let bytes = vault::encrypt_with_password(&password, &plain)?;
+        std::fs::write(&path, bytes)?;
+        Ok(path.display().to_string())
+    })
+    .await?;
+    Ok(Some(out))
+}
+
+#[tauri::command]
+pub async fn import_backup(app: AppHandle, password: String) -> Res<Option<ImportReport>> {
+    let Some(path) = pick_file(&app, "Lowdy backup", &["rdbackup"]).await? else {
+        return Ok(None);
+    };
+    let report = blocking(&app, move |st| {
+        let bytes = std::fs::read(&path)?;
+        let plain = vault::decrypt_with_password(&password, &bytes)?;
+        let incoming: VaultData = serde_json::from_slice(&plain)?;
+        let mut r = ImportReport::default();
+        st.write(|d| {
+            for f in &incoming.folders {
+                if !d.folders.iter().any(|x| x.id == f.id) {
+                    d.folders.push(f.clone());
+                }
+            }
+            for g in &incoming.games {
+                if !d.games.iter().any(|x| x.place_id == g.place_id) {
+                    d.games.push(g.clone());
+                }
+            }
+            for a in &incoming.accounts {
+                match d.accounts.iter_mut().find(|x| x.meta.user_id == a.meta.user_id) {
+                    Some(x) => {
+                        x.cookie = a.cookie.clone();
+                        r.updated += 1;
+                    }
+                    None => {
+                        d.accounts.push(a.clone());
+                        r.added += 1;
+                    }
+                }
+            }
+            Ok(())
+        })?;
+        Ok(r)
+    })
+    .await?;
+    changed(&app);
+    Ok(Some(report))
+}
+
+// ================================================================== presets
+
+#[tauri::command]
+pub fn save_preset(app: AppHandle, st: St, name: String, account_ids: Vec<String>, target: Option<Target>, target_label: String, tile: bool) -> Res<Preset> {
+    let name = name.trim().to_string();
+    if name.is_empty() {
+        return fail("Give the preset a name.");
+    }
+    if account_ids.is_empty() {
+        return fail("Select at least one account for the preset.");
+    }
+    let p = st.write(|d| {
+        let p = Preset { id: uuid::Uuid::new_v4().to_string(), name, account_ids, target, target_label, tile };
+        d.presets.push(p.clone());
+        Ok(p)
+    })?;
+    changed(&app);
+    Ok(p)
+}
+
+#[tauri::command]
+pub fn delete_preset(app: AppHandle, st: St, id: String) -> Res<()> {
+    st.write(|d| {
+        d.presets.retain(|p| p.id != id);
+        Ok(())
+    })?;
+    changed(&app);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn run_preset(app: AppHandle, id: String) -> Res<usize> {
+    let st = app.state::<AppState>();
+    let preset = st.read(|d| d.presets.iter().find(|p| p.id == id).cloned().ok_or_else(|| AppError::Msg("Preset not found.".into())))?;
+    let Some(target) = preset.target.clone() else {
+        return fail("This preset has no game saved. Edit it and pick a destination.");
+    };
+    let n = sessions::launch_many(app.clone(), preset.account_ids.clone(), target, preset.target_label.clone())?;
+    if preset.tile {
+        let app2 = app.clone();
+        let count = preset.account_ids.len();
+        tauri::async_runtime::spawn(async move {
+            let secs = app2.state::<AppState>().settings().launch_delay_secs.max(4) as u64;
+            tokio::time::sleep(std::time::Duration::from_secs(secs * count as u64 + 6)).await;
+            let pids: Vec<u32> = app2.state::<AppState>().sessions.lock().unwrap().values().filter_map(|s| s.pid).collect();
+            let _ = platform::tile_windows(&pids);
+        });
+    }
+    Ok(n)
+}
+
+// ================================================================== 2FA (TOTP)
+
+#[tauri::command]
+pub fn set_totp(app: AppHandle, st: St, id: String, secret: String) -> Res<()> {
+    extras::validate_totp(&secret)?;
+    st.write(|d| {
+        let a = d.account_mut(&id)?;
+        a.totp_secret = Some(secret.trim().to_string());
+        a.meta.has_totp = true;
+        Ok(())
+    })?;
+    changed(&app);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn clear_totp(app: AppHandle, st: St, id: String) -> Res<()> {
+    st.write(|d| {
+        let a = d.account_mut(&id)?;
+        a.totp_secret = None;
+        a.meta.has_totp = false;
+        Ok(())
+    })?;
+    changed(&app);
+    Ok(())
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TotpCode {
+    code: String,
+    seconds: u64,
+}
+
+#[tauri::command]
+pub fn totp_code(st: St, id: String) -> Res<TotpCode> {
+    let secret = st.read(|d| Ok(d.account(&id)?.totp_secret.clone()))?;
+    let secret = secret.ok_or_else(|| AppError::Msg("No authenticator key saved for this account.".into()))?;
+    let (code, seconds) = extras::totp_now(&secret)?;
+    Ok(TotpCode { code, seconds })
+}
+
+// ================================================================== panic + misc
+
+/// Close every Roblox client and lock the vault, in one move.
+#[tauri::command]
+pub fn panic_button(app: AppHandle, st: St) -> usize {
+    st.cancel_queue.store(true, Ordering::SeqCst);
+    let n = sessions::kill_all_roblox();
+    st.vault.lock().unwrap().lock();
+    st.presence.lock().unwrap().clear();
+    let _ = app.emit("vault-locked", ());
+    n
+}
+
+#[tauri::command]
+pub fn mark_attention(app: AppHandle, st: St, id: String, needs: bool) -> Res<()> {
+    st.write(|d| {
+        d.account_mut(&id)?.meta.needs_attention = needs;
+        Ok(())
+    })?;
+    changed(&app);
+    Ok(())
+}
+
+/// Open the official Roblox group-payout page for the user to move their own
+/// Robux the sanctioned way. RoDeck does not perform the transfer.
+#[tauri::command]
+pub fn open_payouts(group_id: Option<u64>) -> Res<()> {
+    let url = match group_id {
+        Some(g) => format!("https://www.roblox.com/groups/{g}/group#!/revenue/payouts"),
+        None => "https://www.roblox.com/communities".to_string(),
+    };
+    open::that_detached(url).map_err(|e| AppError::Msg(e.to_string()))
+}
+
+#[tauri::command]
+pub async fn test_notification(app: AppHandle) -> Res<()> {
+    extras::event(&app, "Lowdy", "Notifications are working.");
+    Ok(())
+}
+
+/// Wipe the saved browser profile for an account (cookies, passkeys-on-device
+/// state, "trust this device"). The next "Open in browser" starts fresh.
+#[tauri::command]
+pub fn clear_browser_session(app: AppHandle, id: String) -> Res<()> {
+    let label = format!("browser-{}", id.replace('-', ""));
+    if let Some(w) = app.get_webview_window(&label) {
+        let _ = w.close();
+    }
+    let dir = app.path().app_data_dir()?.join("browser").join(&id);
+    let app2 = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = app2.emit("data-changed", ());
+    });
+    Ok(())
+}

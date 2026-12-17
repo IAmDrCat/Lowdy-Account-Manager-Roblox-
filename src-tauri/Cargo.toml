@@ -1,0 +1,58 @@
+[package]
+name = "rodeck"
+version = "1.0.0"
+description = "Lowdy - a fast, secure multi-account manager for Roblox"
+edition = "2021"
+license = "MIT"
+
+[lib]
+name = "rodeck_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["tray-icon", "image-png"] }
+tauri-plugin-single-instance = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["time", "sync", "macros", "rt"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+argon2 = "0.5"
+chacha20poly1305 = "0.10"
+rand = "0.8"
+base64 = "0.22"
+zeroize = "1"
+sysinfo = "0.33"
+urlencoding = "2"
+uuid = { version = "1", features = ["v4"] }
+open = "5"
+thiserror = "2"
+regex = "1"
+futures = "0.3"
+tauri-plugin-dialog = "2"
+tauri-plugin-notification = "2"
+hmac = "0.12"
+sha1 = "0.10"
+base32 = "0.5"
+windows-sys = { version = "0.59", optional = true, features = ["Win32_Foundation","Win32_Security","Win32_Security_Cryptography","Win32_System_Threading","Win32_UI_WindowsAndMessaging"] }
+
+[features]
+wincheck = ["dep:windows-sys"]
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+  "Win32_Foundation",
+  "Win32_Security",
+  "Win32_Security_Cryptography",
+  "Win32_System_Threading",
+  "Win32_System_Memory",
+  "Win32_UI_WindowsAndMessaging",
+] }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true

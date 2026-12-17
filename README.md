@@ -1,0 +1,86 @@
+# Lowdy
+
+A fast, secure multi-account manager for Roblox, written in Rust (Tauri 2).
+It's a from-scratch alternative to ic3w0lf's Roblox Account Manager with a modern UI and more features.
+
+![Accounts](docs/accounts.png)
+
+## Features
+
+**Accounts**
+- Add accounts by logging in through a private Roblox window (Lowdy never sees your password), by pasting a `.ROBLOSECURITY` cookie, by bulk-pasting cookies, or by importing `AccountData.json` from the original Roblox Account Manager (aliases, descriptions and groups come along).
+- Live dashboard: avatar, online / in-game / Studio status, the game each account is in, Robux, Premium, and session health.
+- Folders (drag accounts onto them), tags, colors, favorites, aliases, notes, custom drag-to-reorder.
+- Instant search across names, tags, notes and IDs, plus filters (In game, Online, Running, Auto-rejoin, Expired) and sorting.
+- Multi-select (click, Ctrl-click, Shift-click, Ctrl+A) with bulk launch, move, tag, auto-rejoin, check and remove.
+- "Open in browser" opens roblox.com already signed in as that account, in an isolated window.
+- "Sign out other sessions" kills every other login for an account (e.g. if a cookie leaked) and keeps Lowdy signed in.
+
+**Launching**
+- One destination bar understands place IDs, game links, `games/start?placeId=…&gameInstanceId=…`, private server links, new `roblox.com/share?code=…` links, profile links and `@username` (follow a user).
+- Mass launch with a configurable delay; each Roblox process is matched to its account.
+- Multi-Roblox (several clients at once), window titles renamed to the account name, optional low CPU priority.
+- Arrange all Roblox windows into a grid with one click.
+
+**Auto-rejoin**
+- Relaunches clients that close or crash, with backoff.
+- Detects disconnects (kicked, error 277, frozen) using Roblox presence and restarts the client after N minutes out of a game.
+- Falls back to a fresh server if the original one keeps failing.
+
+**Servers & games**
+- Server browser with player bars, ping and FPS, sorting, "hide full", and paging.
+- Join a specific server, join the emptiest server that fits everyone, or **spread** selected accounts across different servers.
+- Game library with favorites, recents and Roblox game search.
+
+**Security**
+- Everything is in one encrypted vault (`%APPDATA%\app.rodeck.manager\vault.rodeck`), sealed with XChaCha20-Poly1305.
+- Protect it with a master password (Argon2id, 64 MiB) or with your Windows account (DPAPI).
+- Auto-lock after inactivity, password-encrypted backups you can restore on another PC.
+- Login and browser windows load roblox.com with no access to Lowdy's internals. Cookies are only ever sent to roblox.com.
+
+**Quality of life**
+- Command palette (`Ctrl+K`), live session timers, activity log and launch history, system tray (keep running in the background), accent colors and compact mode.
+
+## Build and run (Windows 10/11)
+
+1. Install **Rust** from https://rustup.rs (accept the defaults; it installs the Visual Studio C++ build tools if they're missing).
+2. Double-click **`build.bat`**. The first build takes a few minutes.
+3. The installer appears in `src-tauri\target\release\bundle\nsis\`, and a portable `rodeck.exe` in `src-tauri\target\release\`.
+
+To run in development mode with live reload of the UI: `build.bat dev`.
+
+Manual commands, if you prefer:
+```
+cargo install tauri-cli --version "^2" --locked
+cd src-tauri
+cargo tauri dev      # run
+cargo tauri build    # installer
+cargo test --lib     # unit tests
+```
+
+**No Rust on your PC?** Push this folder to a GitHub repo and run the included *Build Lowdy for Windows* workflow (Actions tab). It uploads the installer as an artifact.
+
+**UI preview without building:** serve the `ui` folder (`python -m http.server` inside it) and open it in a browser. It runs on demo data.
+
+## Project layout
+
+```
+ui/                 Front end (plain HTML/CSS/JS, no build step)
+  app.js            Views, state, actions
+  api.js            Bridge to Rust (+ demo backend for browser preview)
+  styles.css
+src-tauri/src/
+  vault.rs          Encrypted storage, data model
+  roblox.rs         Roblox web API client (CSRF handling, presence, servers, tickets…)
+  launcher.rs       Link parsing and roblox-player: URI building
+  sessions.rs       Launch queue, process tracking, auto-rejoin watchdog
+  platform.rs       Windows: multi-instance mutex, DPAPI, window titles/tiling, priority
+  commands.rs       Everything the UI can call
+```
+
+## Notes
+
+- Close every Roblox window before enabling Multi-Roblox. Roblox client updates can break multi-instance behavior.
+- Using several accounts and automation may go against Roblox's Terms of Use. Use it at your own risk.
+- A `.ROBLOSECURITY` cookie is a full login. Never share one, and never paste yours into tools you don't trust.
+- Lowdy is not affiliated with or endorsed by Roblox Corporation.
