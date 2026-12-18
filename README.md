@@ -73,8 +73,8 @@ One-time setup: add the signing key as a repository secret named `TAURI_SIGNING_
 
 For each release:
 1. Raise `version` in `src-tauri/tauri.conf.json` and `src-tauri/Cargo.toml`.
-2. Commit, then push a tag with that version: `git tag v1.1.1 && git push origin v1.1.1`.
-3. The *Build Lowdy for Windows* workflow builds the installer, signs it and publishes a GitHub release with `latest.json`. Installed copies pick it up on their next check, and the lowdy.app download button points at it straight away.
+2. Commit and push to `main`.
+3. On the Actions tab, open *Build Lowdy for Windows* and choose *Run workflow*. It builds the installer, signs it and publishes a GitHub release tagged `v<version>` with `latest.json`. Pushing a tag such as `v1.1.1` does the same. Installed copies pick it up on their next check, and the lowdy.app download button points at it straight away.
 
 ## Website
 

@@ -1,9 +1,9 @@
 name: Build Lowdy for Windows
 
-# Push a tag like v1.1.0 to publish a release. The app's auto-updater reads
-# latest.json from the newest release, so every tagged release reaches users
-# on their next check. Run it by hand from the Actions tab for a test build
-# (the installer is uploaded as an artifact and nothing is published).
+# Publishes a release for the version in src-tauri/tauri.conf.json, tagged
+# v<version>. Start it with "Run workflow" on the Actions tab, or by pushing a
+# tag like v1.2.0. The app's auto-updater reads latest.json from the newest
+# release, so every release reaches users on their next check.
 
 on:
   workflow_dispatch:
@@ -42,23 +42,17 @@ jobs:
         run: cargo test --lib
 
       - name: Build and publish release
-        if: startsWith(github.ref, 'refs/tags/v')
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
           tauriScript: npx --yes @tauri-apps/cli@2
-          tagName: ${{ github.ref_name }}
-          releaseName: Lowdy ${{ github.ref_name }}
-          releaseBody: See the changes at https://github.com/${{ github.repository }}/commits/${{ github.ref_name }}
+          tagName: v__VERSION__
+          releaseName: Lowdy v__VERSION__
+          releaseBody: See the changes at https://github.com/${{ github.repository }}/commits/v__VERSION__
           releaseDraft: false
           prerelease: false
           includeUpdaterJson: true
-
-      - name: Build (test run)
-        if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
-        working-directory: src-tauri
-        run: npx --yes @tauri-apps/cli@2 build
 
       - uses: actions/upload-artifact@v4
         with:
