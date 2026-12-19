@@ -3,7 +3,7 @@
 A fast, secure multi-account manager for Roblox, written in Rust (Tauri 2).
 It's a from-scratch alternative to ic3w0lf's Roblox Account Manager with a modern UI and more features.
 
-![Accounts](site/assets/rb-accounts.webp)
+![Accounts](images/accounts.webp)
 
 ## Features
 
@@ -74,11 +74,11 @@ One-time setup: add the signing key as a repository secret named `TAURI_SIGNING_
 For each release:
 1. Raise `version` in `src-tauri/tauri.conf.json` and `src-tauri/Cargo.toml`.
 2. Commit and push to `main`.
-3. On the Actions tab, open *Build Lowdy for Windows* and choose *Run workflow*. It builds the installer, signs it and publishes a GitHub release tagged `v<version>` with `latest.json`. Pushing a tag such as `v1.1.1` does the same. Installed copies pick it up on their next check, and the lowdy.app download button points at it straight away.
+3. On the Actions tab, open *Build Lowdy for Windows* and choose *Run workflow*. It builds the installer, signs it and publishes a GitHub release tagged `v<version>` with `latest.json`. Pushing a tag such as `v1.1.1` does the same. Installed copies pick it up on their next check, and the download button on [lowdy-roblox.lowdy.app](https://lowdy-roblox.lowdy.app/) points at it straight away.
 
 ## Website
 
-`site/` is lowdy.app: the Minecraft launcher page, the Roblox page (`roblox.html`), help and privacy. See `site/README.md`.
+The website is [lowdy-roblox.lowdy.app](https://lowdy-roblox.lowdy.app/). Its files are in https://github.com/IAmDrCat/lowdy, under `sites/lowdy-roblox`.
 
 ## Project layout
 
@@ -95,7 +95,7 @@ src-tauri/src/
   platform.rs       Windows: multi-instance mutex, DPAPI, window titles/tiling, priority
   commands.rs       Everything the UI can call
   updater.rs        Auto-update from GitHub Releases
-site/               lowdy.app
+images/             Screenshot for this page
 ```
 
 ## Notes
