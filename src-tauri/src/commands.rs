@@ -1,5 +1,6 @@
 use crate::error::{fail, now_ms, AppError, Res};
 use crate::launcher::{self, Target};
+use crate::passkey;
 use crate::platform;
 use crate::roblox::{AuthUser, GameDetails, Presence, ServerPage};
 use crate::sessions::{self, SessionStatus, SessionsPayload};
@@ -463,6 +464,151 @@ pub async fn relogin_account(app: AppHandle, id: String) -> Res<()> {
     Ok(())
 }
 
+// ================================================================== passkeys
+
+/// Lowdy's own window, so the Windows Hello prompt opens on top of it.
+fn main_hwnd(app: &AppHandle) -> isize {
+    #[cfg(windows)]
+    if let Some(h) = app.get_webview_window("main").and_then(|w| w.hwnd().ok()) {
+        return h.0 as isize;
+    }
+    let _ = app;
+    0
+}
+
+/// Run a Windows passkey prompt off the async runtime; it blocks until the
+/// person answers it.
+async fn passkey_prompt<T: Send + 'static>(app: &AppHandle, f: impl FnOnce(isize) -> Res<T> + Send + 'static) -> Res<T> {
+    let hwnd = main_hwnd(app);
+    tauri::async_runtime::spawn_blocking(move || f(hwnd)).await.map_err(|e| AppError::Msg(e.to_string()))?
+}
+
+fn remember_passkey(st: &AppState, id: &str, passkey_id: String) -> Res<()> {
+    st.write(|d| {
+        d.account_mut(id)?.meta.passkey_id = Some(passkey_id);
+        Ok(())
+    })
+}
+
+/// Create a passkey for an account in the Windows passkey manager. When Roblox
+/// wants the person to confirm it's them first, its settings page opens and
+/// Lowdy waits for the passkey to be added there.
+#[tauri::command]
+pub async fn save_passkey(app: AppHandle, id: String) -> Res<()> {
+    let st = app.state::<AppState>();
+    let (cookie, meta) = st.secret(&id)?;
+    let passkey_id = match create_passkey(&app, &cookie).await? {
+        Some(k) => k,
+        None => {
+            st.log(&app, "info", format!("Roblox wants to check it's you before adding a passkey to {}. Finish it in the window that opened.", meta.username));
+            create_passkey_in_window(&app, &id, &cookie).await?
+        }
+    };
+    remember_passkey(&st, &id, passkey_id)?;
+    st.log(&app, "info", format!("Saved a Windows passkey for {}.", meta.username));
+    changed(&app);
+    Ok(())
+}
+
+/// Returns the new passkey's id, or `None` when Roblox asks for a check that
+/// only the person can complete.
+async fn create_passkey(app: &AppHandle, cookie: &str) -> Res<Option<String>> {
+    let st = app.state::<AppState>();
+    let Some(start) = st.rbx.passkey_create_start(cookie).await? else {
+        return Ok(None);
+    };
+    let req = passkey::parse_create(&start.options)?;
+    let client = passkey::client_data("webauthn.create", &req.challenge);
+    let client2 = client.clone();
+    let made = passkey_prompt(app, move |hwnd| passkey::create(hwnd, &req, &client2)).await?;
+    let response = passkey::create_response(&made, &client);
+    let result = st.rbx.passkey_create_finish(cookie, &start.session_id, "Windows Lowdy", &response).await;
+    if matches!(result, Ok(true)) {
+        return Ok(Some(passkey::b64(&made.id)));
+    }
+    // A dropped connection can hide a yes, so ask before undoing anything.
+    if result.is_err() {
+        let ids = st.rbx.passkey_ids(cookie).await.unwrap_or_default();
+        if ids.iter().any(|k| passkey::unb64(k).is_ok_and(|k| k == made.id)) {
+            return Ok(Some(passkey::b64(&made.id)));
+        }
+    }
+    // Roblox didn't take it, so don't leave a passkey in Windows that can't sign in.
+    if !passkey::delete(&made.id) {
+        st.log(app, "warn", "Roblox didn't accept the new passkey, but Windows still lists it. You can delete it in Windows Settings > Accounts > Passkeys.");
+    }
+    result.map(|_| None)
+}
+
+async fn create_passkey_in_window(app: &AppHandle, id: &str, cookie: &str) -> Res<String> {
+    let st = app.state::<AppState>();
+    let before = st.rbx.passkey_ids(cookie).await?;
+    let label = format!("passkey-{}", id.replace('-', ""));
+    open_signed_in(app, id, label.clone(), "https://www.roblox.com/my/account#!/info", Some(passkey::WINDOWS_ONLY_JS))?;
+    let deadline = now_ms() + 10 * 60_000;
+    loop {
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        // Look at the window before the list, so a passkey added just before
+        // the window closed still counts.
+        let win = app.get_webview_window(&label);
+        if let Ok(now) = st.rbx.passkey_ids(cookie).await {
+            if let Some(new) = now.into_iter().find(|k| !before.contains(k)) {
+                if let Some(w) = win {
+                    let _ = w.close();
+                }
+                // Keep one spelling of the id, whichever base64 Roblox used.
+                return Ok(passkey::b64(&passkey::unb64(&new)?));
+            }
+        }
+        let Some(w) = win else {
+            return fail("The window was closed before a passkey was added.");
+        };
+        if now_ms() > deadline {
+            let _ = w.close();
+            return fail("No passkey was added in time. Try again when you're ready.");
+        }
+    }
+}
+
+/// Sign in with a passkey from the Windows passkey manager. With `id`, signs
+/// that saved account back in; without it, adds whichever account is picked.
+#[tauri::command]
+pub async fn login_passkey(app: AppHandle, id: Option<String>) -> Res<AccountMeta> {
+    let st = app.state::<AppState>();
+    if !st.unlocked() {
+        return Err(AppError::Locked);
+    }
+    let expected = match &id {
+        Some(id) => Some(st.read(|d| Ok(d.account(id)?.meta.clone()))?),
+        None => None,
+    };
+    let start = st.rbx.passkey_login_start().await?;
+    let mut req = passkey::parse_sign(&start.options)?;
+    // A known passkey goes straight to that account instead of the picker.
+    if let Some(k) = expected.as_ref().and_then(|m| m.passkey_id.as_deref()) {
+        req.allow = vec![passkey::unb64(k)?];
+    }
+    let client = passkey::client_data("webauthn.get", &req.challenge);
+    let client2 = client.clone();
+    let signed = passkey_prompt(&app, move |hwnd| passkey::sign(hwnd, &req, &client2)).await?;
+    let response = passkey::sign_response(&signed, &client);
+    let Some(cookie) = st.rbx.passkey_login_finish(&start.session_id, &response).await? else {
+        return fail("Roblox wants an extra check for this sign-in. Use \"Log in with Roblox\" instead.");
+    };
+
+    let user = st.rbx.authenticated(&cookie).await?;
+    if let Some(m) = expected.filter(|m| m.user_id != user.id) {
+        return fail(format!("That passkey is for {}, not {}. Nothing was changed.", user.name, m.username));
+    }
+    let (meta, added) = upsert(&st, &cookie, &user, Extras::default())?;
+    remember_passkey(&st, &meta.id, passkey::b64(&signed.id))?;
+    enrich(&st, &meta.id).await;
+    let meta = st.read(|d| Ok(d.account(&meta.id)?.meta.clone()))?;
+    st.log(&app, "info", format!("{} {} with a Windows passkey.", if added { "Added" } else { "Signed in" }, meta.username));
+    changed(&app);
+    Ok(meta)
+}
+
 /// Forget an account's saved password (keeps the account and its session).
 #[tauri::command]
 pub fn forget_login(app: AppHandle, id: String) -> Res<()> {
@@ -475,34 +621,43 @@ pub fn forget_login(app: AppHandle, id: String) -> Res<()> {
 
 #[tauri::command]
 pub async fn open_account_browser(app: AppHandle, id: String) -> Res<()> {
-    let st = app.state::<AppState>();
-    let (cookie, meta) = st.secret(&id)?;
     let label = format!("browser-{}", id.replace('-', ""));
+    open_signed_in(&app, &id, label, "https://www.roblox.com/home", None)
+}
+
+/// Open a Roblox window signed in as an account, then go to `dest`. `script`
+/// runs on every page the window loads.
+fn open_signed_in(app: &AppHandle, id: &str, label: String, dest: &'static str, script: Option<&str>) -> Res<()> {
+    let st = app.state::<AppState>();
+    let (cookie, meta) = st.secret(id)?;
     if let Some(w) = app.get_webview_window(&label) {
         let _ = w.set_focus();
         return Ok(());
     }
     // A persistent, per-account profile so each account keeps its own logged-in
     // session and they don't clobber each other.
-    let dir = app.path().app_data_dir()?.join("browser").join(&id);
+    let dir = app.path().app_data_dir()?.join("browser").join(id);
     let _ = std::fs::create_dir_all(&dir);
 
     // Start on a real Roblox page (logged out) so WebView2 initializes its core
     // and warms the profile's cookie store for roblox.com before we inject.
     let start: tauri::Url = "https://www.roblox.com/login".parse().unwrap();
-    let _win = WebviewWindowBuilder::new(&app, &label, WebviewUrl::External(start))
+    let mut builder = WebviewWindowBuilder::new(app, &label, WebviewUrl::External(start))
         .title(format!("{} · Roblox (Lowdy)", meta.label()))
         .inner_size(1200.0, 820.0)
         .center()
-        .data_directory(dir)
-        .build()?;
+        .data_directory(dir);
+    if let Some(js) = script {
+        builder = builder.initialization_script(js);
+    }
+    builder.build()?;
 
     // Inject the session cookie on the UI thread, retrying until WebView2's core
     // is ready and the cookie is actually present in the jar, then load /home.
     let app2 = app.clone();
     let label_report = meta.label();
     tauri::async_runtime::spawn(async move {
-        let home: tauri::Url = "https://www.roblox.com/home".parse().unwrap();
+        let home: tauri::Url = dest.parse().unwrap();
         let site: tauri::Url = "https://www.roblox.com".parse().unwrap();
         let mut injected = false;
         for _ in 0..24 {
@@ -1308,8 +1463,10 @@ pub async fn test_notification(app: AppHandle) -> Res<()> {
 #[tauri::command]
 pub fn clear_browser_session(app: AppHandle, id: String) -> Res<()> {
     let label = format!("browser-{}", id.replace('-', ""));
-    if let Some(w) = app.get_webview_window(&label) {
-        let _ = w.close();
+    for label in [label, format!("passkey-{}", id.replace('-', ""))] {
+        if let Some(w) = app.get_webview_window(&label) {
+            let _ = w.close();
+        }
     }
     let dir = app.path().app_data_dir()?.join("browser").join(&id);
     let app2 = app.clone();

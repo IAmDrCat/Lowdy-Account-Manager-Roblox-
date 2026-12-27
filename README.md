@@ -9,6 +9,7 @@ It's a from-scratch alternative to ic3w0lf's Roblox Account Manager with a moder
 
 **Accounts**
 - Add accounts by logging in through a private Roblox window (Lowdy never sees your password), by pasting a `.ROBLOSECURITY` cookie, by bulk-pasting cookies, or by importing `AccountData.json` from the original Roblox Account Manager (aliases, descriptions and groups come along).
+- Windows passkeys: *Save Windows passkey* on an account adds a passkey to the Windows passkey manager (Windows Hello), and *Add account > Windows passkey* signs in with one. Needs Windows 10 1903 or later with a Windows Hello PIN. Roblox may ask for your password or a code before it adds a passkey; its own window opens for that.
 - Live dashboard: avatar, online / in-game / Studio status, the game each account is in, Robux, Premium, and session health.
 - Folders (drag accounts onto them), tags, colors, favorites, aliases, notes, custom drag-to-reorder.
 - Instant search across names, tags, notes and IDs, plus filters (In game, Online, Running, Auto-rejoin, Expired) and sorting.
@@ -90,6 +91,7 @@ ui/                 Front end (plain HTML/CSS/JS, no build step)
 src-tauri/src/
   vault.rs          Encrypted storage, data model
   roblox.rs         Roblox web API client (CSRF handling, presence, servers, tickets…)
+  passkey.rs        Windows passkeys: WebAuthn requests and the Windows API
   launcher.rs       Link parsing and roblox-player: URI building
   sessions.rs       Launch queue, process tracking, auto-rejoin watchdog
   platform.rs       Windows: multi-instance mutex, DPAPI, window titles/tiling, priority

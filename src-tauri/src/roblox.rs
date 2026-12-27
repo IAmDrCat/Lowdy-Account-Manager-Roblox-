@@ -69,6 +69,15 @@ pub struct GameDetails {
     pub icon_url: Option<String>,
 }
 
+/// Roblox's half of a passkey request. `options` is WebAuthn JSON in a string.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PasskeyStart {
+    #[serde(alias = "creationOptions", alias = "authenticationOptions")]
+    pub options: String,
+    pub session_id: String,
+}
+
 fn key(cookie: &str) -> u64 {
     let mut h = DefaultHasher::new();
     cookie.hash(&mut h);
@@ -235,8 +244,11 @@ impl Rbx {
     /// completed by the person in a real Roblox window. Lowdy never answers
     /// those challenges itself.
     pub async fn login(&self, username: &str, password: &str) -> Res<Option<String>> {
+        self.login_with(&json!({ "ctype": "Username", "cvalue": username, "password": password })).await
+    }
+
+    async fn login_with(&self, body: &Value) -> Res<Option<String>> {
         let url = "https://auth.roblox.com/v2/login";
-        let body = json!({ "ctype": "Username", "cvalue": username, "password": password });
         let mut token = String::new();
         for attempt in 0..2 {
             let mut rb = self
@@ -244,7 +256,7 @@ impl Rbx {
                 .post(url)
                 .header(REFERER, "https://www.roblox.com/login")
                 .header(ORIGIN, "https://www.roblox.com")
-                .json(&body);
+                .json(body);
             if !token.is_empty() {
                 rb = rb.header("x-csrf-token", token.as_str());
             }
@@ -289,6 +301,81 @@ impl Rbx {
             return Err(roblox_error(status, &text));
         }
         Ok(None)
+    }
+
+    // ------------------------------------------------------------ passkeys
+
+    /// Ask Roblox for a passkey sign-in challenge. No account is needed yet.
+    pub async fn passkey_login_start(&self) -> Res<PasskeyStart> {
+        let mut token = String::new();
+        loop {
+            let mut rb = self
+                .http
+                .post("https://auth.roblox.com/v1/passkey/StartAuthentication")
+                .header(REFERER, "https://www.roblox.com/login")
+                .header(ORIGIN, "https://www.roblox.com")
+                .json(&json!({}));
+            if !token.is_empty() {
+                rb = rb.header("x-csrf-token", token.as_str());
+            }
+            let resp = rb.send().await?;
+            let status = resp.status();
+            if status == StatusCode::FORBIDDEN && token.is_empty() {
+                if let Some(t) = resp.headers().get("x-csrf-token").and_then(|h| h.to_str().ok()).filter(|t| !t.is_empty()) {
+                    token = t.to_string();
+                    continue;
+                }
+            }
+            if !status.is_success() {
+                let text = resp.text().await.unwrap_or_default();
+                return Err(roblox_error(status, &text));
+            }
+            return Ok(resp.json().await?);
+        }
+    }
+
+    /// Finish a passkey sign-in. Like `login`, returns `None` when Roblox wants
+    /// the person to complete another step.
+    pub async fn passkey_login_finish(&self, session_id: &str, response: &str) -> Res<Option<String>> {
+        self.login_with(&json!({ "ctype": "Passkey", "cvalue": session_id, "password": response })).await
+    }
+
+    /// Start adding a passkey to an account. Returns `None` when Roblox first
+    /// wants the person to confirm it's them (password, email code or 2-step).
+    pub async fn passkey_create_start(&self, cookie: &str) -> Res<Option<PasskeyStart>> {
+        let body = json!({ "isSilentUpgrade": false });
+        match self.passkey_post(cookie, "StartRegistration", &body).await? {
+            Some(resp) => Ok(Some(resp.json().await?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Returns false when Roblox wants the person to confirm it's them first.
+    pub async fn passkey_create_finish(&self, cookie: &str, session_id: &str, nickname: &str, response: &str) -> Res<bool> {
+        let body = json!({ "sessionId": session_id, "credentialNickname": nickname, "attestationResponse": response });
+        Ok(self.passkey_post(cookie, "FinishRegistration", &body).await?.is_some())
+    }
+
+    /// Ids of every passkey on the account.
+    pub async fn passkey_ids(&self, cookie: &str) -> Res<Vec<String>> {
+        let v: Value = self
+            .json(Some(cookie), Method::POST, "https://auth.roblox.com/v1/passkey/ListCredentials", Some(&json!({ "all": true })))
+            .await?;
+        Ok(v["credentials"].as_array().into_iter().flatten().filter_map(|c| c["credentialID"].as_str()).map(String::from).collect())
+    }
+
+    async fn passkey_post(&self, cookie: &str, action: &str, body: &Value) -> Res<Option<reqwest::Response>> {
+        let url = format!("https://auth.roblox.com/v1/passkey/{action}");
+        let resp = self.send(Some(cookie), Method::POST, &url, Some(body), Some("https://www.roblox.com/my/account")).await?;
+        if resp.headers().get("rblx-challenge-id").is_some() {
+            return Ok(None);
+        }
+        let status = resp.status();
+        if !status.is_success() {
+            let text = resp.text().await.unwrap_or_default();
+            return Err(roblox_error(status, &text));
+        }
+        Ok(Some(resp))
     }
 
     /// Signs the account out everywhere else and returns a fresh cookie.

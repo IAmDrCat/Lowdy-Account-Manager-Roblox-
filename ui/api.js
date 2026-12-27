@@ -165,6 +165,8 @@ async function demo(cmd, a) {
     case 'tile_windows': return 3;
     case 'refresh_accounts': case 'refresh_presence': return null;
     case 'relogin_account': { const x = accounts.find((y) => y.id === a.id); if (x) { x.sessionOk = true; } changed(); return null; }
+    case 'save_passkey': { const x = byId(a.id); if (x) x.passkeyId = 'demo'; changed(); return null; }
+    case 'login_passkey': { const x = byId(a.id); if (!x) throw 'Not available in the browser preview. Run the Lowdy app to use this.'; x.sessionOk = true; x.passkeyId = 'demo'; changed(); return x; }
     case 'forget_login': { const x = accounts.find((y) => y.id === a.id); if (x) x.hasLogin = false; changed(); return null; }
     case 'open_payouts': throw 'Opens in the Lowdy app. This is a browser preview.';
     case 'test_notification': return null;
