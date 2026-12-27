@@ -337,7 +337,8 @@ impl Rbx {
     /// Finish a passkey sign-in. Like `login`, returns `None` when Roblox wants
     /// the person to complete another step.
     pub async fn passkey_login_finish(&self, session_id: &str, response: &str) -> Res<Option<String>> {
-        self.login_with(&json!({ "ctype": "Passkey", "cvalue": session_id, "password": response })).await
+        // Same order as Roblox's login page: the signed answer, then the session.
+        self.login_with(&json!({ "ctype": "Passkey", "cvalue": response, "password": session_id })).await
     }
 
     /// Start adding a passkey to an account. Returns `None` when Roblox first
