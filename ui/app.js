@@ -165,7 +165,8 @@ function modal({ title, body, confirm = 'Save', danger = false, wide = false, ca
     const close = (v) => { root.classList.remove('open'); root.innerHTML = ''; resolve(v); };
     $('.modal-backdrop', root).onclick = () => close(null);
     $('[data-m=cancel]', root)?.addEventListener('click', () => close(null));
-    form.onkeydown = (e) => e.key === 'Escape' && close(null);
+    // Braces matter: returning false from an on* handler cancels the key press.
+    form.onkeydown = (e) => { if (e.key === 'Escape') close(null); };
     form.onsubmit = (e) => {
       e.preventDefault();
       const v = Object.fromEntries(new FormData(form).entries());
