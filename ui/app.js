@@ -580,6 +580,7 @@ function viewAccounts() {
         <p class="muted">Log in through a secure Roblox window. Lowdy stores the session encrypted and never sees your password.</p>
         <div class="row-gap">
           <button class="btn primary" data-act="add-browser">${icon('globe')} Log in with Roblox</button>
+          <button class="btn ghost" data-act="add-passkey">${icon('shield')} Windows passkey</button>
           <button class="btn ghost" data-act="add-login">${icon('key')} Username &amp; password</button>
           <button class="btn ghost" data-act="add-cookie">${icon('key')} Paste a cookie</button>
           <button class="btn ghost" data-act="import-ram">${icon('upload')} Import from RAM</button>
@@ -899,13 +900,17 @@ function renderDrawer() {
     ${a.needsAttention ? `<div class="attention-row">${icon('alert')}<span class="grow">Flagged: hit a human-check / lock. Open the browser to clear it.</span><button class="link" data-act="clear-attention">Clear flag</button></div>` : ''}
     <div class="drawer-actions">
       ${a.sessionOk === false
-        ? `<button class="btn warn block" data-act="relogin">${icon('key')} ${a.hasLogin ? 'Re-login with saved password' : 'Log in again'}</button>`
+        ? `<button class="btn warn block" data-act="relogin">${icon('key')} ${a.passkeyId ? 'Log in with Windows passkey' : a.hasLogin ? 'Re-login with saved password' : 'Log in again'}</button>
+           ${a.passkeyId
+             ? `<button class="btn ghost block" data-act="${a.hasLogin ? 'relogin-password' : 'add-browser'}">${a.hasLogin ? 'Use saved password' : 'Log in another way'}</button>`
+             : `<button class="btn ghost block" data-act="relogin-passkey">${icon('shield')} Use a Windows passkey</button>`}`
         : `<button class="btn primary block" data-act="play" ${S.target ? '' : 'disabled'}>${icon('play')} ${S.target ? `Play ${esc(S.target.label)}` : 'Pick a game to play'}</button>`}
       <div class="btn-row">
         <button class="btn ghost sm" data-act="browser" title="Open roblox.com logged in as this account">${icon('globe')} Browser</button>
         <button class="btn ghost sm" data-act="profile" title="Open profile page">${icon('external')} Profile</button>
         <button class="btn ghost sm" data-act="refresh-one">${icon('refresh')} Refresh</button>
       </div>
+      ${a.sessionOk === false || a.passkeyId ? '' : `<button class="btn ghost sm" data-act="save-passkey" title="Add a passkey for this account to the Windows passkey manager (Windows Hello)">${icon('shield')} Save Windows passkey</button>`}
     </div>
     <div class="fields">
       <label>Alias<input data-field="alias" value="${esc(a.alias)}" placeholder="Nickname shown instead of display name"></label>
@@ -916,6 +921,7 @@ function renderDrawer() {
       <div class="set-row tight"><div><b>Auto-rejoin</b><p class="muted small">Relaunch if this client closes or disconnects.</p></div><label class="switch"><input type="checkbox" data-act="toggle-rejoin" ${a.autoRejoin ? 'checked' : ''}><i></i></label></div>
     </div>
     ${a.hasLogin ? `<div class="saved-login">${icon('key')}<span class="grow">Password saved in vault</span><button class="link" data-act="forget-login">Forget</button></div>` : ''}
+    ${a.passkeyId ? `<div class="saved-login">${icon('shield')}<span class="grow">Passkey saved in Windows</span>${a.sessionOk === false ? '' : '<button class="link" data-act="save-passkey">Save again</button>'}</div>` : ''}
     <div class="totp-block" id="totp-block">
       ${a.hasTotp
         ? `<div class="totp-head"><span class="muted small">Authenticator code</span><button class="link" data-act="clear-totp">Remove</button></div>
@@ -1007,6 +1013,25 @@ async function addBrowser() {
   toast('A Roblox login window is opening. Log in there and Lowdy will save the account.', 'info', 6000);
   const a = await run(() => api('add_account_browser'));
   if (a) { toast(`Added ${a.username}`, 'success'); S.drawer = a.id; await refetch(); }
+}
+
+async function addPasskey() {
+  toast('Pick a Roblox passkey in the Windows prompt.', 'info', 6000);
+  const a = await run(() => api('login_passkey', { id: null }), (a) => `Signed in as ${a.username}`);
+  if (a) { S.drawer = a.id; await refetch(); }
+}
+
+async function savePasskey() {
+  const a = acct(S.drawer);
+  if (!a || S.savingPasskey) return;
+  if (a.passkeyId && !(await confirmBox('Save another passkey?', 'Lowdy already saved a Windows passkey for this account. Only do this if you deleted it from Windows.', 'Save passkey', false))) return;
+  S.savingPasskey = true;
+  toast('Confirm with Windows Hello. If a Roblox window opens, choose Add Passkey there.', 'info', 9000);
+  try {
+    await run(() => api('save_passkey', { id: a.id }), `Windows passkey saved for ${nameOf(a)}`);
+  } finally {
+    S.savingPasskey = false;
+  }
 }
 
 async function addLogin() {
@@ -1144,6 +1169,7 @@ function palette() {
   const cmds = [
     ...Object.entries(TITLES).map(([v, l]) => ({ label: `Go to ${l}`, icon: 'chevron', run: () => go(v) })),
     { label: 'Add account (log in)', icon: 'plus', run: addBrowser },
+    { label: 'Add account with Windows passkey', icon: 'shield', run: addPasskey },
     { label: 'Add account with cookie', icon: 'key', run: addCookie },
     { label: 'Launch selected accounts', icon: 'play', run: () => launch([...S.selected]) },
     { label: 'Select all visible accounts', icon: 'check', run: () => { visibleAccounts().forEach((a) => S.selected.add(a.id)); renderAll(); } },
@@ -1216,9 +1242,14 @@ const actions = {
   details: (id) => { S.drawer = S.drawer === id ? null : id; renderContent(); renderDrawer(); },
   relogin: (id) => {
     const a = acct(id || S.drawer);
-    if (a?.hasLogin) return run(() => api('relogin_account', { id: a.id }), 'Signed back in');
+    if (a?.passkeyId) return actions['relogin-passkey'](a.id);
+    if (a?.hasLogin) return actions['relogin-password'](a.id);
     return addBrowser();
   },
+  'relogin-passkey': (id) => run(() => api('login_passkey', { id: id || S.drawer }), (a) => `Signed ${a.username} back in`),
+  'relogin-password': (id) => run(() => api('relogin_account', { id: id || S.drawer }), 'Signed back in'),
+  'save-passkey': savePasskey,
+  'add-passkey': addPasskey,
   'view-grid': () => saveSettings({ view: 'grid' }).then(renderContent),
   'view-list': () => saveSettings({ view: 'list' }).then(renderContent),
   'refresh-all': () => run(() => api('refresh_accounts', { ids: null }), 'Accounts refreshed'),

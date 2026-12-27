@@ -2,6 +2,7 @@ mod commands;
 mod error;
 mod extras;
 mod launcher;
+mod passkey;
 mod platform;
 mod roblox;
 mod sessions;
@@ -96,6 +97,8 @@ pub fn run() {
             commands::add_account_browser,
             commands::add_account_login,
             commands::relogin_account,
+            commands::save_passkey,
+            commands::login_passkey,
             commands::forget_login,
             commands::open_account_browser,
             commands::import_cookies,

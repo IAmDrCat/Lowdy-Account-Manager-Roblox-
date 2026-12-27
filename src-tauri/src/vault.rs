@@ -51,6 +51,9 @@ pub struct AccountMeta {
     pub robux_history: Vec<[i64; 2]>,
     /// Account was last seen hitting the "confirm you're human" lock.
     pub needs_attention: bool,
+    /// The Windows passkey saved for this account, if Lowdy made one. This is
+    /// only its public id; the key itself stays in Windows.
+    pub passkey_id: Option<String>,
 }
 
 impl AccountMeta {
