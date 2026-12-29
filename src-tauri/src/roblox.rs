@@ -328,7 +328,9 @@ impl Rbx {
     /// completed by the person in a real Roblox window. Lowdy never answers
     /// those challenges itself.
     pub async fn login(&self, username: &str, password: &str) -> Res<Option<String>> {
-        self.login_with(&json!({ "ctype": "Username", "cvalue": username, "password": password })).await
+        // Usernames can't contain an @, so this is an email address.
+        let ctype = if username.contains('@') { "Email" } else { "Username" };
+        self.login_with(&json!({ "ctype": ctype, "cvalue": username, "password": password })).await
     }
 
     async fn login_with(&self, body: &Value) -> Res<Option<String>> {
@@ -346,6 +348,9 @@ impl Rbx {
             }
             let resp = rb.send().await?;
             let status = resp.status();
+            if status == StatusCode::TOO_MANY_REQUESTS {
+                return Err(AppError::RateLimited);
+            }
 
             // CSRF handshake: first call is refused with the token to use.
             if status == StatusCode::FORBIDDEN {

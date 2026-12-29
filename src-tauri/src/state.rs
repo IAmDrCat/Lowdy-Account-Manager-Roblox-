@@ -1,3 +1,4 @@
+use crate::bitwarden::FoundLogin;
 use crate::error::{now_ms, AppError, Res};
 use crate::platform::{self, MultiInstance};
 use crate::roblox::{Presence, Rbx};
@@ -37,6 +38,11 @@ pub struct AppState {
     last_rejoin: Mutex<HashMap<String, bool>>,
     /// Sessions Roblox replaced while the vault was locked: (old, new).
     pending_cookies: Mutex<Vec<(String, String)>>,
+    /// Roblox logins read from Bitwarden, only while they're being imported.
+    pub found_logins: Mutex<Vec<FoundLogin>>,
+    /// Held during an imported login's sign-in, with when the last one started,
+    /// so they go one at a time and spaced out.
+    pub import_turn: tokio::sync::Mutex<Option<tokio::time::Instant>>,
 }
 
 impl AppState {
@@ -56,6 +62,8 @@ impl AppState {
             last_settings: Mutex::new(Settings::default()),
             last_rejoin: Mutex::new(HashMap::new()),
             pending_cookies: Mutex::new(Vec::new()),
+            found_logins: Mutex::new(Vec::new()),
+            import_turn: tokio::sync::Mutex::new(None),
         }
     }
 
@@ -103,6 +111,7 @@ impl AppState {
         self.vault.lock().unwrap().lock();
         self.rbx.forget();
         self.presence.lock().unwrap().clear();
+        self.found_logins.lock().unwrap().clear();
     }
 
     /// Roblox replaced a session: save the new one in place of the old.
