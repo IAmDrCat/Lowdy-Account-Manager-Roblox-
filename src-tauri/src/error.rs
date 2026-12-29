@@ -8,6 +8,8 @@ pub enum AppError {
     Locked,
     #[error("This account's session has expired. Log in to it again.")]
     SessionExpired,
+    #[error("Roblox wants to check it's you on this account. Open it in the browser from Lowdy, finish the check, then try again.")]
+    NeedsCheck,
     #[error("Roblox is rate-limiting requests. Wait a few seconds and try again.")]
     RateLimited,
     #[error("Network error: {0}")]

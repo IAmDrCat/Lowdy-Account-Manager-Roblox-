@@ -54,6 +54,10 @@ pub struct AccountMeta {
     /// The Windows passkey saved for this account, if Lowdy made one. This is
     /// only its public id; the key itself stays in Windows.
     pub passkey_id: Option<String>,
+    /// When this account last signed in through Lowdy.
+    pub login_at: Option<u64>,
+    /// Total time its clients have been open.
+    pub play_secs: u64,
 }
 
 impl AccountMeta {
@@ -109,6 +113,8 @@ pub struct Game {
     pub favorite: bool,
     pub last_played: Option<u64>,
     pub playing: Option<u64>,
+    /// Total client time spent in this game across all accounts.
+    pub play_secs: u64,
 }
 
 #[derive(Clone, Serialize, Deserialize, Debug)]
@@ -133,6 +139,14 @@ pub struct Settings {
     pub discord_webhook: String,
     pub discord_enabled: bool,
     pub auto_update: bool,
+    /// Frame rate cap written to Roblox's own settings before a launch. 0 = leave alone.
+    pub fps_limit: u32,
+    /// The cap Roblox had before Lowdy changed it, to put back when the limit is turned off.
+    pub fps_original: Option<i64>,
+    /// Keep Roblox's shared cookie file locked so clients don't swap accounts on teleport.
+    pub teleport_fix: bool,
+    pub minimize_clients: bool,
+    pub start_with_windows: bool,
 }
 
 impl Default for Settings {
@@ -157,6 +171,11 @@ impl Default for Settings {
             discord_webhook: String::new(),
             discord_enabled: false,
             auto_update: true,
+            fps_limit: 0,
+            fps_original: None,
+            teleport_fix: false,
+            minimize_clients: false,
+            start_with_windows: false,
         }
     }
 }
@@ -335,20 +354,33 @@ impl Vault {
     pub fn new(dir: &Path) -> Self {
         let _ = std::fs::create_dir_all(dir);
         let path = dir.join("vault.rodeck");
-        let mode = std::fs::read(&path)
-            .ok()
-            .and_then(|b| serde_json::from_slice::<VaultFile>(&b).ok())
-            .map(|f| f.mode);
-        Self { path, key: None, mode, kdf: None, data: None }
+        let mut v = Self { path, key: None, mode: None, kdf: None, data: None };
+        v.mode = v.read_file().ok().map(|f| f.mode);
+        v
+    }
+
+    fn bak(&self) -> PathBuf {
+        self.path.with_extension("rodeck.bak")
+    }
+
+    /// Read the vault file, or the copy from the save before it when the main
+    /// file is missing or unreadable (a crash or power cut during a save).
+    fn read_file(&self) -> Res<VaultFile> {
+        let load = |p: &Path| -> Res<VaultFile> { Ok(serde_json::from_slice(&std::fs::read(p)?)?) };
+        load(&self.path).or_else(|e| load(&self.bak()).map_err(|_| e))
     }
 
     pub fn status(&self) -> VaultStatus {
         VaultStatus {
-            exists: self.path.exists(),
+            exists: self.path.exists() || self.bak().exists(),
             unlocked: self.data.is_some(),
             mode: self.mode,
             os_protection_available: platform::OS_PROTECTION,
         }
+    }
+
+    pub fn needs_password(&self) -> bool {
+        self.mode == Some(Mode::Password)
     }
 
     pub fn data(&self) -> Res<&VaultData> {
@@ -382,7 +414,7 @@ impl Vault {
 
     /// Create a brand-new vault. `None` password = protect with the Windows account.
     pub fn create(&mut self, password: Option<&str>) -> Res<()> {
-        if self.path.exists() {
+        if self.path.exists() || self.bak().exists() {
             return fail("A vault already exists.");
         }
         self.set_key_for(password)?;
@@ -394,8 +426,7 @@ impl Vault {
         if self.data.is_some() {
             return Ok(());
         }
-        let bytes = std::fs::read(&self.path)?;
-        let file: VaultFile = serde_json::from_slice(&bytes)?;
+        let file = self.read_file()?;
         let key: Key = match file.mode {
             Mode::Password => {
                 let pw = password.filter(|p| !p.is_empty()).ok_or_else(|| AppError::Msg("Enter your master password.".into()))?;
@@ -472,7 +503,10 @@ impl Vault {
             return Err(AppError::Locked);
         }
         self.set_key_for(new_password)?;
-        self.save()
+        self.save()?;
+        // The previous copy still opens with the old password.
+        let _ = std::fs::remove_file(self.bak());
+        Ok(())
     }
 
     /// Check a password against the open vault without changing anything.
@@ -508,9 +542,16 @@ impl Vault {
         };
         let bytes = serde_json::to_vec_pretty(&file)?;
         let tmp = self.path.with_extension("tmp");
-        std::fs::write(&tmp, &bytes)?;
-        if self.path.exists() {
-            let _ = std::fs::copy(&self.path, self.path.with_extension("rodeck.bak"));
+        {
+            use std::io::Write;
+            let mut f = std::fs::File::create(&tmp)?;
+            f.write_all(&bytes)?;
+            // Reach the disk before replacing the old file.
+            f.sync_all()?;
+        }
+        // Don't replace a good copy with a damaged vault.
+        if std::fs::read(&self.path).is_ok_and(|b| serde_json::from_slice::<VaultFile>(&b).is_ok()) {
+            let _ = std::fs::copy(&self.path, self.bak());
         }
         std::fs::rename(&tmp, &self.path)?;
         Ok(())
@@ -540,6 +581,19 @@ mod tests {
         let mut v2 = Vault::new(&dir);
         v2.unlock(None).unwrap();
         assert_eq!(v2.data().unwrap().accounts[0].meta.username, "alt1");
+
+        // A damaged vault opens from the copy of the save before it.
+        v2.save().unwrap();
+        v2.lock();
+        std::fs::write(dir.join("vault.rodeck"), [0u8; 64]).unwrap();
+        let mut v3 = Vault::new(&dir);
+        assert!(v3.status().exists && v3.mode.is_some());
+        v3.unlock(None).unwrap();
+        assert_eq!(v3.data().unwrap().accounts[0].cookie, "SECRET");
+        v3.save().unwrap();
+        v3.change_password(Some("newpass1")).unwrap();
+        assert!(!v3.bak().exists());
+
         let b = encrypt_with_password("backup1", b"hello").unwrap();
         assert_eq!(&decrypt_with_password("backup1", &b).unwrap()[..], b"hello");
         assert!(decrypt_with_password("nope!!", &b).is_err());

@@ -14,6 +14,50 @@ pub fn is_roblox_process(name: &str) -> bool {
     n == "robloxplayerbeta.exe" || n == "robloxplayerbeta" || n == "robloxplayer"
 }
 
+/// Roblox's own installer/updater, which runs before the client after an update.
+pub fn is_roblox_installer(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    n.starts_with("robloxplayerinstaller") || n.starts_with("robloxplayerlauncher")
+}
+
+/// Where the Roblox client keeps its settings and shared cookie file.
+fn roblox_dir() -> Option<std::path::PathBuf> {
+    std::env::var_os("LOCALAPPDATA").map(|d| std::path::PathBuf::from(d).join("Roblox"))
+}
+
+/// Swap the frame rate cap inside a Roblox settings file. Returns the new text
+/// and the cap it had, or `None` when the file has no such setting.
+fn with_frame_cap(xml: &str, cap: i64) -> Option<(String, i64)> {
+    let re = regex::Regex::new(r#"(<int name="FramerateCap">)(-?\d+)(</int>)"#).ok()?;
+    let old = re.captures(xml)?.get(2)?.as_str().parse().ok()?;
+    Some((re.replace(xml, format!("${{1}}{cap}${{3}}")).into_owned(), old))
+}
+
+/// Set Roblox's maximum frame rate, the same setting as in its in-game menu.
+/// Clients read it when they start. Returns the previous cap.
+pub fn set_frame_cap(cap: i64) -> Res<i64> {
+    let missing = || crate::error::AppError::Msg("Roblox hasn't saved its settings yet. Open a game once, close it, then try again.".into());
+    let dir = roblox_dir().ok_or_else(missing)?;
+    let re = regex::Regex::new(r"^GlobalBasicSettings_(\d+)\.xml$").unwrap();
+    // The number is the settings version; the highest one is in use.
+    let (_, path) = std::fs::read_dir(&dir)
+        .map_err(|_| missing())?
+        .flatten()
+        .filter_map(|e| Some((re.captures(&e.file_name().to_string_lossy())?[1].parse::<u32>().ok()?, e.path())))
+        .max()
+        .ok_or_else(missing)?;
+    let (new, old) = with_frame_cap(&std::fs::read_to_string(&path)?, cap).ok_or_else(missing)?;
+    if old != cap {
+        let tmp = path.with_extension("xml.lowdy");
+        std::fs::write(&tmp, new)?;
+        if let Err(e) = std::fs::rename(&tmp, &path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e.into());
+        }
+    }
+    Ok(old)
+}
+
 #[cfg(any(windows, feature = "wincheck"))]
 mod imp {
     use super::*;
@@ -22,14 +66,15 @@ mod imp {
     use windows_sys::Win32::Security::Cryptography::{
         CryptProtectData, CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
     };
+    use windows_sys::Win32::System::Registry::{RegDeleteKeyValueW, RegSetKeyValueW, HKEY_CURRENT_USER, REG_SZ};
     use windows_sys::Win32::System::Threading::{
         CreateMutexW, OpenProcess, SetPriorityClass, BELOW_NORMAL_PRIORITY_CLASS,
         NORMAL_PRIORITY_CLASS, PROCESS_SET_INFORMATION,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GetWindow, GetWindowThreadProcessId, IsWindowVisible, SetWindowPos,
+        EnumWindows, GetWindow, GetWindowThreadProcessId, IsIconic, IsWindowVisible, SetForegroundWindow, SetWindowPos,
         SetWindowTextW, ShowWindow, SystemParametersInfoW, GW_OWNER, SPI_GETWORKAREA,
-        SWP_NOACTIVATE, SWP_NOZORDER, SW_RESTORE,
+        SWP_NOACTIVATE, SWP_NOZORDER, SW_MINIMIZE, SW_RESTORE,
     };
 
     fn wide(s: &str) -> Vec<u16> {
@@ -62,6 +107,38 @@ mod imp {
             return fail("Couldn't enable multi-Roblox. Close every Roblox window and try again.");
         }
         Ok(MultiInstance { handles })
+    }
+
+    /// Holds Roblox's shared cookie file so no client can read it. Every client
+    /// shares that file, so with several open one can pick up another's login when
+    /// it teleports between places (error 773).
+    pub fn lock_cookie_file() -> Res<std::fs::File> {
+        let path = roblox_dir()
+            .map(|d| d.join("LocalStorage").join("RobloxCookies.dat"))
+            .filter(|p| p.exists())
+            .ok_or_else(|| crate::error::AppError::Msg("Roblox hasn't made its cookie file yet. Open Roblox once first.".into()))?;
+        let mut o = std::fs::OpenOptions::new();
+        o.read(true);
+        #[cfg(windows)]
+        std::os::windows::fs::OpenOptionsExt::share_mode(&mut o, 0);
+        o.open(path).map_err(|_| crate::error::AppError::Msg("Couldn't lock Roblox's cookie file. Close every Roblox window first.".into()))
+    }
+
+    /// Start (or stop starting) Lowdy when this Windows user signs in.
+    pub fn set_autostart(on: bool) -> Res<()> {
+        let key = wide("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
+        let name = wide("Lowdy Account Manager");
+        let code = if on {
+            let cmd = wide(&format!("\"{}\" --hidden", std::env::current_exe()?.display()));
+            unsafe { RegSetKeyValueW(HKEY_CURRENT_USER, key.as_ptr(), name.as_ptr(), REG_SZ, cmd.as_ptr() as *const c_void, (cmd.len() * 2) as u32) }
+        } else {
+            unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, key.as_ptr(), name.as_ptr()) }
+        };
+        // 2 = it wasn't there to begin with.
+        if code == 0 || (!on && code == 2) {
+            return Ok(());
+        }
+        fail(format!("Windows didn't let Lowdy change its startup setting (error {code})."))
     }
 
     pub fn protect(data: &[u8], entropy: &[u8]) -> Res<Vec<u8>> {
@@ -140,6 +217,26 @@ mod imp {
         !wins.is_empty()
     }
 
+    /// Bring a client's window to the front.
+    pub fn focus_window(pid: u32) -> bool {
+        let Some(h) = windows_for_pid(pid).first().copied() else { return false };
+        unsafe {
+            if IsIconic(h as HWND) != 0 {
+                ShowWindow(h as HWND, SW_RESTORE);
+            }
+            SetForegroundWindow(h as HWND);
+        }
+        true
+    }
+
+    pub fn minimize_window(pid: u32) -> bool {
+        let wins = windows_for_pid(pid);
+        for h in &wins {
+            unsafe { ShowWindow(*h as HWND, SW_MINIMIZE) };
+        }
+        !wins.is_empty()
+    }
+
     pub fn tile_windows(pids: &[u32]) -> Res<usize> {
         let hwnds: Vec<isize> = pids.iter().filter_map(|p| windows_for_pid(*p).first().copied()).collect();
         if hwnds.is_empty() {
@@ -186,6 +283,18 @@ mod imp {
     pub fn enable_multi_instance() -> Res<MultiInstance> {
         Ok(MultiInstance)
     }
+    pub fn lock_cookie_file() -> Res<std::fs::File> {
+        fail("Only needed on Windows.")
+    }
+    pub fn set_autostart(_on: bool) -> Res<()> {
+        Ok(())
+    }
+    pub fn focus_window(_pid: u32) -> bool {
+        false
+    }
+    pub fn minimize_window(_pid: u32) -> bool {
+        false
+    }
     pub fn protect(_data: &[u8], _entropy: &[u8]) -> Res<Vec<u8>> {
         fail("Windows account protection is only available on Windows.")
     }
@@ -204,3 +313,23 @@ mod imp {
 }
 
 pub use imp::*;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn swaps_only_the_frame_cap() {
+        let xml = r#"<Properties><int name="FramerateCap">-1</int><int name="Fullscreen">1</int></Properties>"#;
+        let (new, old) = with_frame_cap(xml, 30).unwrap();
+        assert_eq!(old, -1);
+        assert_eq!(new, xml.replace("-1", "30"));
+        assert!(with_frame_cap("<Properties/>", 30).is_none());
+    }
+
+    #[test]
+    fn tells_roblox_processes_apart() {
+        assert!(is_roblox_process("RobloxPlayerBeta.exe") && !is_roblox_process("RobloxStudioBeta.exe"));
+        assert!(is_roblox_installer("RobloxPlayerInstaller.exe") && !is_roblox_installer("RobloxPlayerBeta.exe"));
+    }
+}

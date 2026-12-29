@@ -9,14 +9,23 @@ use serde_json::{json, Value};
 use std::collections::hash_map::DefaultHasher;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
 
 const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
 pub struct Rbx {
     http: reqwest::Client,
     csrf: Mutex<HashMap<u64, String>>,
+    /// Sessions Roblox has replaced since they were read from the vault: hash of
+    /// the old cookie -> the new cookie. Lets work already under way with an old
+    /// copy carry on.
+    rotated: Mutex<HashMap<u64, String>>,
+    on_rotate: OnceLock<RotateFn>,
 }
+
+/// Called with (old cookie, new cookie) when Roblox replaces a session.
+type RotateFn = Box<dyn Fn(&str, &str) + Send + Sync>;
 
 #[derive(Deserialize, Serialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
@@ -78,6 +87,18 @@ pub struct PasskeyStart {
     pub session_id: String,
 }
 
+/// The session in a Set-Cookie header, or `None` for other cookies and for the
+/// empty value Roblox sends when it signs a session out.
+fn session_from_set_cookie(header: &str) -> Option<String> {
+    let rest = header.trim_start().strip_prefix(".ROBLOSECURITY=")?;
+    let val = rest.split(';').next().unwrap_or("").trim().trim_matches('"');
+    (val.len() > 50).then(|| val.to_string())
+}
+
+fn new_session(headers: &HeaderMap) -> Option<String> {
+    headers.get_all("set-cookie").iter().filter_map(|v| v.to_str().ok()).find_map(session_from_set_cookie)
+}
+
 fn key(cookie: &str) -> u64 {
     let mut h = DefaultHasher::new();
     cookie.hash(&mut h);
@@ -106,15 +127,59 @@ impl Rbx {
         h.insert("Accept", HeaderValue::from_static("application/json"));
         let http = reqwest::Client::builder()
             .default_headers(h)
-            .timeout(std::time::Duration::from_secs(20))
+            .timeout(Duration::from_secs(20))
             .build()
             .expect("http client");
-        Self { http, csrf: Mutex::new(HashMap::new()) }
+        Self { http, csrf: Mutex::new(HashMap::new()), rotated: Mutex::new(HashMap::new()), on_rotate: OnceLock::new() }
     }
 
-    /// Send a request, transparently handling Roblox's CSRF token handshake.
+    /// Set what happens when Roblox replaces a session (once, at start-up).
+    pub fn on_rotate(&self, f: impl Fn(&str, &str) + Send + Sync + 'static) {
+        let _ = self.on_rotate.set(Box::new(f));
+    }
+
+    /// The newest known version of a cookie.
+    pub fn current(&self, cookie: &str) -> String {
+        let map = self.rotated.lock().unwrap();
+        let mut c = cookie.to_string();
+        // Bounded, so a loop in the map can't hang us.
+        for _ in 0..32 {
+            match map.get(&key(&c)) {
+                Some(n) => c = n.clone(),
+                None => break,
+            }
+        }
+        c
+    }
+
+    /// Forget replaced sessions and tokens, for when the vault locks.
+    pub fn forget(&self) {
+        self.rotated.lock().unwrap().clear();
+        self.csrf.lock().unwrap().clear();
+    }
+
+    /// Roblox swaps a session for a new one every few hours to days and stops
+    /// accepting the old one later, so a replacement has to be kept.
+    fn note_rotation(&self, used: &str, headers: &HeaderMap) {
+        let Some(new) = new_session(headers).filter(|n| n != used) else { return };
+        {
+            let mut map = self.rotated.lock().unwrap();
+            map.remove(&key(&new));
+            map.insert(key(used), new.clone());
+        }
+        if let Some(f) = self.on_rotate.get() {
+            f(used, &new);
+        }
+    }
+
+    /// Send a request, transparently handling Roblox's CSRF token handshake,
+    /// session replacement and short rate limits.
     async fn send(&self, cookie: Option<&str>, method: Method, url: &str, body: Option<&Value>, referer: Option<&str>) -> Res<reqwest::Response> {
-        for attempt in 0..2 {
+        let mut csrf_tried = false;
+        let mut waits = 0;
+        for _ in 0..6 {
+            let used = cookie.map(|c| self.current(c));
+            let cookie = used.as_deref();
             let mut rb = self
                 .http
                 .request(method.clone(), url)
@@ -135,20 +200,35 @@ impl Rbx {
             };
             let resp = rb.send().await?;
             let status = resp.status();
+            if let Some(c) = cookie {
+                self.note_rotation(c, resp.headers());
+            }
             if status == StatusCode::FORBIDDEN {
                 if let (Some(c), Some(t)) = (cookie, resp.headers().get("x-csrf-token")) {
                     if let Ok(t) = t.to_str() {
-                        self.csrf.lock().unwrap().insert(key(c), t.to_string());
-                        if attempt == 0 {
+                        self.csrf.lock().unwrap().insert(key(&self.current(c)), t.to_string());
+                        if !csrf_tried {
+                            csrf_tried = true;
                             continue;
                         }
                     }
                 }
             }
-            if status == StatusCode::UNAUTHORIZED && cookie.is_some() {
+            if let (StatusCode::UNAUTHORIZED, Some(c)) = (status, cookie) {
+                // Another request may have been handed a newer session meanwhile.
+                if self.current(c) != c {
+                    continue;
+                }
                 return Err(AppError::SessionExpired);
             }
             if status == StatusCode::TOO_MANY_REQUESTS {
+                // Reads are safe to repeat, so sit out a short limit.
+                let secs = resp.headers().get("retry-after").and_then(|h| h.to_str().ok()).and_then(|s| s.parse::<u64>().ok()).unwrap_or(2 << waits);
+                if method == Method::GET && waits < 2 && secs <= 10 {
+                    waits += 1;
+                    tokio::time::sleep(Duration::from_secs(secs.max(1))).await;
+                    continue;
+                }
                 return Err(AppError::RateLimited);
             }
             return Ok(resp);
@@ -176,7 +256,8 @@ impl Rbx {
         let v: Value = self
             .json(Some(cookie), Method::GET, &format!("https://economy.roblox.com/v1/users/{user_id}/currency"), None)
             .await?;
-        Ok(v["robux"].as_i64().unwrap_or(0))
+        // A missing balance isn't a balance of zero.
+        v["robux"].as_i64().ok_or_else(|| AppError::Msg("Roblox didn't return a Robux balance.".into()))
     }
 
     pub async fn premium(&self, cookie: &str, user_id: u64) -> Res<bool> {
@@ -231,6 +312,9 @@ impl Rbx {
         if let Some(t) = resp.headers().get("rbx-authentication-ticket").and_then(|h| h.to_str().ok()) {
             return Ok(t.to_string());
         }
+        if resp.headers().get("rblx-challenge-id").is_some() {
+            return Err(AppError::NeedsCheck);
+        }
         let status = resp.status();
         let text = resp.text().await.unwrap_or_default();
         Err(roblox_error(status, &text))
@@ -283,18 +367,8 @@ impl Rbx {
 
             if status.is_success() {
                 // Straight sign-in: the fresh session arrives as a Set-Cookie.
-                for v in resp.headers().get_all("set-cookie") {
-                    if let Ok(s) = v.to_str() {
-                        if let Some(rest) = s.strip_prefix(".ROBLOSECURITY=") {
-                            let val = rest.split(';').next().unwrap_or("").trim().to_string();
-                            if val.len() > 50 {
-                                return Ok(Some(val));
-                            }
-                        }
-                    }
-                }
                 // Success-shaped but no cookie means a 2-step prompt is waiting.
-                return Ok(None);
+                return Ok(new_session(resp.headers()));
             }
 
             let text = resp.text().await.unwrap_or_default();
@@ -384,15 +458,8 @@ impl Rbx {
         let resp = self
             .send(Some(cookie), Method::POST, "https://www.roblox.com/authentication/signoutfromallsessionsandreauthenticate", None, None)
             .await?;
-        for v in resp.headers().get_all("set-cookie") {
-            if let Ok(s) = v.to_str() {
-                if let Some(rest) = s.strip_prefix(".ROBLOSECURITY=") {
-                    let val = rest.split(';').next().unwrap_or("").to_string();
-                    if !val.is_empty() {
-                        return Ok(val);
-                    }
-                }
-            }
+        if let Some(c) = new_session(resp.headers()) {
+            return Ok(c);
         }
         let status = resp.status();
         let text = resp.text().await.unwrap_or_default();
@@ -412,7 +479,7 @@ impl Rbx {
         if universe_ids.is_empty() {
             return Ok(vec![]);
         }
-        let ids = universe_ids.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(",");
+        let ids = universe_ids.iter().take(50).map(|i| i.to_string()).collect::<Vec<_>>().join(",");
         let v: Value = self.json(None, Method::GET, &format!("https://games.roblox.com/v1/games?universeIds={ids}"), None).await?;
         let icons: Value = self
             .json(
@@ -503,5 +570,94 @@ impl Rbx {
             Some(&json!({ "linkId": code, "linkType": link_type })),
         )
         .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    fn cookie(c: char) -> String {
+        format!("_|WARNING:-DO-NOT-SHARE-THIS.--x|_{}", c.to_string().repeat(80))
+    }
+
+    fn headers(value: &str) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        h.append("set-cookie", HeaderValue::from_static("GuestData=UserID=-1; path=/"));
+        h.append("set-cookie", HeaderValue::from_str(&format!(".ROBLOSECURITY={value}; domain=.roblox.com; path=/; secure; HttpOnly")).unwrap());
+        h
+    }
+
+    #[test]
+    fn follows_replaced_sessions() {
+        let (a, b, c) = (cookie('A'), cookie('B'), cookie('C'));
+        let rbx = Rbx::new();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let s2 = seen.clone();
+        rbx.on_rotate(move |old, new| s2.lock().unwrap().push((old.to_string(), new.to_string())));
+
+        rbx.note_rotation(&a, &headers(&b));
+        rbx.note_rotation(&b, &headers(&c));
+        assert_eq!(rbx.current(&a), c);
+        assert_eq!(*seen.lock().unwrap(), vec![(a.clone(), b.clone()), (b.clone(), c.clone())]);
+
+        // The same session again, a sign-out and unrelated cookies change nothing.
+        rbx.note_rotation(&c, &headers(&c));
+        rbx.note_rotation(&c, &headers(""));
+        rbx.note_rotation(&c, &HeaderMap::new());
+        assert_eq!(seen.lock().unwrap().len(), 2);
+
+        // Going back to an earlier session can't loop.
+        rbx.note_rotation(&c, &headers(&a));
+        assert_eq!(rbx.current(&c), a);
+        assert_eq!(rbx.current(&a), a);
+
+        rbx.forget();
+        assert_eq!(rbx.current(&c), c);
+    }
+
+    /// A stand-in for Roblox: answers one request per reply and returns what it was sent.
+    fn serve(replies: Vec<String>) -> (String, std::thread::JoinHandle<Vec<String>>) {
+        use std::io::{Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", l.local_addr().unwrap());
+        let t = std::thread::spawn(move || {
+            let mut seen = Vec::new();
+            for r in replies {
+                let (mut c, _) = l.accept().unwrap();
+                let mut buf = Vec::new();
+                while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let mut b = [0u8; 4096];
+                    let n = c.read(&mut b).unwrap();
+                    buf.extend_from_slice(&b[..n]);
+                }
+                seen.push(String::from_utf8_lossy(&buf).into_owned());
+                c.write_all(format!("HTTP/1.1 {r}content-length: 0\r\nconnection: close\r\n\r\n").as_bytes()).unwrap();
+            }
+            seen
+        });
+        (url, t)
+    }
+
+    #[tokio::test]
+    async fn uses_the_new_session_from_then_on() {
+        let (a, b) = (cookie('A'), cookie('B'));
+        let mut rbx = Rbx::new();
+        rbx.http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let (url, t) = serve(vec![
+            "403 Forbidden\r\nx-csrf-token: tok\r\n".into(),
+            format!("200 OK\r\nset-cookie: .ROBLOSECURITY={b}; domain=.roblox.com; path=/\r\n"),
+            "429 Too Many Requests\r\nretry-after: 1\r\n".into(),
+            "200 OK\r\n".into(),
+            "401 Unauthorized\r\n".into(),
+        ]);
+        assert!(rbx.send(Some(&a), Method::POST, &url, None, None).await.unwrap().status().is_success());
+        // Still holding the old copy, but the new session is what gets sent.
+        assert!(rbx.send(Some(&a), Method::GET, &url, None, None).await.unwrap().status().is_success());
+        assert!(matches!(rbx.send(Some(&a), Method::GET, &url, None, None).await, Err(AppError::SessionExpired)));
+        let seen = t.join().unwrap();
+        assert!(seen[1].contains("x-csrf-token: tok") && seen[1].contains(&a));
+        assert!(seen[2..].iter().all(|r| r.contains(&b) && !r.contains(&a)));
     }
 }
