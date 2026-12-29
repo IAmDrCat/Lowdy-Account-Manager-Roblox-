@@ -1,3 +1,4 @@
+mod bitwarden;
 mod commands;
 mod error;
 mod extras;
@@ -112,6 +113,12 @@ pub fn run() {
             commands::open_account_browser,
             commands::import_cookies,
             commands::import_ram,
+            commands::bitwarden_status,
+            commands::bitwarden_install,
+            commands::bitwarden_login,
+            commands::bitwarden_read,
+            commands::bitwarden_sign_in,
+            commands::bitwarden_done,
             commands::refresh_accounts,
             commands::update_accounts,
             commands::reorder_accounts,

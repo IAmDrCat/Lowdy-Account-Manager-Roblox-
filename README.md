@@ -9,6 +9,7 @@ It's a from-scratch alternative to ic3w0lf's Roblox Account Manager with a moder
 
 **Accounts**
 - Add accounts by logging in through a private Roblox window (Lowdy never sees your password), by pasting a `.ROBLOSECURITY` cookie, by bulk-pasting cookies, or by importing `AccountData.json` from the original Roblox Account Manager (aliases, descriptions and groups come along).
+- Import from Bitwarden: *Add account > Import from Bitwarden* finds the Roblox logins in your vault and signs in to the ones you pick, one at a time. It uses Bitwarden's official command-line tool (Lowdy can install it for you), reads only logins for roblox.com, and locks the vault again afterwards. 2-step codes and human checks are left to you, in a Roblox window.
 - Windows passkeys: *Save Windows passkey* on an account adds a passkey to the Windows passkey manager (Windows Hello), and *Add account > Windows passkey* signs in with one. Needs Windows 10 1903 or later with a Windows Hello PIN. Roblox usually wants to check it's you before it adds a passkey; its own sign-in window opens for that.
 - Live dashboard: avatar, online / in-game / Studio status, the game each account is in, Robux, Premium, and session health.
 - Logins stay fresh: Roblox replaces each session every few hours to days, and Lowdy saves the new one as soon as it arrives.
@@ -96,6 +97,7 @@ ui/                 Front end (plain HTML/CSS/JS, no build step)
 src-tauri/src/
   vault.rs          Encrypted storage, data model
   roblox.rs         Roblox web API client (CSRF handling, presence, servers, tickets…)
+  bitwarden.rs      Reads Roblox logins from Bitwarden through its command-line tool
   passkey.rs        Windows passkeys: WebAuthn requests and the Windows API
   launcher.rs       Link parsing and roblox-player: URI building
   sessions.rs       Launch queue, process tracking, auto-rejoin watchdog

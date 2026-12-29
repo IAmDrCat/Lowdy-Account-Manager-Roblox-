@@ -1,3 +1,4 @@
+use crate::bitwarden::{self, FoundLogin};
 use crate::error::{fail, now_ms, AppError, Res};
 use crate::launcher::{self, Target};
 use crate::passkey;
@@ -474,27 +475,31 @@ pub async fn add_account_login(app: AppHandle, username: String, password: Strin
     if username.is_empty() || password.is_empty() {
         return fail("Enter both a username and a password.");
     }
-    let creds = || crate::vault::LoginCreds { username: username.clone(), password: password.clone() };
-
-    // Fast path: Roblox signs us straight in with no challenge.
-    let cookie = match st.rbx.login(&username, &password).await {
-        Ok(Some(c)) => c,
-        Ok(None) => {
-            // 2-step or captcha: let the person finish in a real Roblox window.
-            st.log(&app, "info", format!("Roblox needs a verification step for {username}. Finish it in the window that opened."));
-            capture_login(&app, Some((username.clone(), password.clone()))).await?
-        }
-        Err(e) => return Err(e),
-    };
-
-    let user = st.rbx.authenticated(&cookie).await?;
-    let (meta, added) = upsert(&st, &st.rbx.current(&cookie), &user, Extras::default())?;
-    store_creds(&st, user.id, if remember { Some(creds()) } else { None })?;
+    let (user, meta, added) = password_sign_in(&app, &username, &password).await?;
+    store_creds(&st, user.id, remember.then_some(vault::LoginCreds { username, password }))?;
     enrich(&st, &meta.id).await;
     let meta = st.read(|d| Ok(d.account(&meta.id)?.meta.clone()))?;
     st.log(&app, "info", format!("{} {} via password.", if added { "Added" } else { "Signed in" }, meta.username));
     changed(&app);
     Ok(meta)
+}
+
+/// Sign in with a username and password and save the session. The last value
+/// says whether the account is new to Lowdy.
+async fn password_sign_in(app: &AppHandle, username: &str, password: &str) -> Res<(AuthUser, AccountMeta, bool)> {
+    let st = app.state::<AppState>();
+    // Fast path: Roblox signs us straight in with no challenge.
+    let cookie = match st.rbx.login(username, password).await? {
+        Some(c) => c,
+        None => {
+            // 2-step or captcha: let the person finish in a real Roblox window.
+            st.log(app, "info", format!("Roblox needs a verification step for {username}. Finish it in the window that opened."));
+            capture_login(app, Some((username.to_string(), password.to_string()))).await?
+        }
+    };
+    let user = st.rbx.authenticated(&cookie).await?;
+    let (meta, added) = upsert(&st, &st.rbx.current(&cookie), &user, Extras::default())?;
+    Ok((user, meta, added))
 }
 
 /// Re-sign-in an account that has saved credentials (e.g. after its cookie
@@ -911,6 +916,130 @@ pub async fn import_ram(app: AppHandle) -> Res<Option<ImportReport>> {
     }
     Ok(Some(import_many(&app, items).await))
 }
+
+// ================================================================== Bitwarden
+
+/// Shortest time between two imported sign-ins, so Roblox doesn't see a burst.
+const IMPORT_GAP: Duration = Duration::from_secs(8);
+
+#[tauri::command]
+pub async fn bitwarden_status() -> Res<bitwarden::Status> {
+    bitwarden::status().await
+}
+
+#[tauri::command]
+pub async fn bitwarden_install() -> Res<()> {
+    bitwarden::install().await
+}
+
+#[tauri::command]
+pub async fn bitwarden_login(server: String) -> Res<bitwarden::Status> {
+    bitwarden::login(&server).await
+}
+
+/// Read the Roblox logins from Bitwarden. The passwords stay here; the window
+/// gets the names to choose from.
+#[tauri::command]
+pub async fn bitwarden_read(app: AppHandle, password: String) -> Res<Vec<bitwarden::LoginInfo>> {
+    let password = zeroize::Zeroizing::new(password);
+    let st = app.state::<AppState>();
+    if !st.unlocked() {
+        return Err(AppError::Locked);
+    }
+    let (found, synced) = bitwarden::read(&password).await?;
+    if !synced {
+        st.log(&app, "warn", "Couldn't sync Bitwarden, so recent changes in your vault may be missing.");
+    }
+    let list = st.read(|d| Ok(found.iter().map(|l| login_info(d, l)).collect()))?;
+    *st.found_logins.lock().unwrap() = found;
+    Ok(list)
+}
+
+fn login_info(d: &VaultData, l: &FoundLogin) -> bitwarden::LoginInfo {
+    let same = |a: &&Account| {
+        a.meta.username.eq_ignore_ascii_case(&l.username) || a.login.as_ref().is_some_and(|c| c.username.eq_ignore_ascii_case(&l.username))
+    };
+    bitwarden::LoginInfo {
+        id: l.id.clone(),
+        name: l.name.clone(),
+        username: l.username.clone(),
+        has_totp: l.totp.is_some(),
+        account_id: d.accounts.iter().find(same).map(|a| a.meta.id.clone()),
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportSignIn {
+    /// "added", "updated", "failed", or "limited" when Roblox wants fewer
+    /// sign-ins and the rest should wait.
+    result: &'static str,
+    username: String,
+    message: String,
+}
+
+/// Sign in one login read from Bitwarden, the same way as "Username & password".
+/// Waits its turn, and tries each password once.
+#[tauri::command]
+pub async fn bitwarden_sign_in(app: AppHandle, id: String, remember: bool) -> Res<ImportSignIn> {
+    let st = app.state::<AppState>();
+    let mut turn = st.import_turn.lock().await;
+    if let Some(last) = *turn {
+        tokio::time::sleep_until(last + IMPORT_GAP).await;
+    }
+    // Checked after the wait: the vault may have been locked meanwhile.
+    if !st.unlocked() {
+        return Err(AppError::Locked);
+    }
+    let login = {
+        let mut found = st.found_logins.lock().unwrap();
+        let i = found.iter().position(|l| l.id == id);
+        i.map(|i| found.remove(i))
+    };
+    let Some(login) = login else {
+        return fail("That login isn't available any more. Start the import again.");
+    };
+    *turn = Some(tokio::time::Instant::now());
+    let signed_in = password_sign_in(&app, &login.username, &login.password).await;
+    let (_, meta, added) = match signed_in {
+        Ok(x) => x,
+        Err(AppError::Locked) => return Err(AppError::Locked),
+        Err(e) => {
+            st.log(&app, "warn", format!("Couldn't sign in {} from Bitwarden: {e}", login.username));
+            let result = if matches!(e, AppError::RateLimited) { "limited" } else { "failed" };
+            return Ok(ImportSignIn { result, username: login.username, message: e.to_string() });
+        }
+    };
+    if remember {
+        st.write(|d| {
+            let a = d.account_mut(&meta.id)?;
+            keep_login(a, &login);
+            Ok(())
+        })?;
+    }
+    enrich(&st, &meta.id).await;
+    st.log(&app, "info", format!("{} {} from Bitwarden.", if added { "Added" } else { "Signed in" }, meta.username));
+    changed(&app);
+    Ok(ImportSignIn { result: if added { "added" } else { "updated" }, username: meta.username, message: String::new() })
+}
+
+/// Save an imported password, and its 2-step key unless the account has one.
+fn keep_login(a: &mut Account, l: &FoundLogin) {
+    a.login = Some(vault::LoginCreds { username: l.username.clone(), password: l.password.to_string() });
+    a.meta.has_login = true;
+    if let Some(t) = l.totp.as_ref().filter(|t| a.totp_secret.is_none() && extras::validate_totp(t).is_ok()) {
+        a.totp_secret = Some(extras::totp_secret(t));
+        a.meta.has_totp = true;
+    }
+}
+
+/// Forget what was read from Bitwarden.
+#[tauri::command]
+pub fn bitwarden_done(st: St) {
+    st.found_logins.lock().unwrap().clear();
+}
+
+// ================================================================== managing accounts
 
 #[tauri::command]
 pub async fn refresh_accounts(app: AppHandle, ids: Option<Vec<String>>) -> Res<()> {
@@ -1734,6 +1863,26 @@ mod tests {
         assert_eq!(cookies, ["new1", "old2", "old3"]);
         assert_eq!((r.added, r.updated), (1, 2));
         assert_eq!(d.presets[0].account_ids, ["here1", "old3"]);
+    }
+
+    #[test]
+    fn keeps_imported_passwords_and_2fa_keys() {
+        let login = |totp: &str| FoundLogin {
+            id: "x".into(),
+            name: "Roblox".into(),
+            username: "Me".into(),
+            password: "pw".to_string().into(),
+            totp: Some(totp.to_string().into()),
+        };
+        let mut a = account("a", 1, "c");
+        a.meta.username = "me".into();
+        keep_login(&mut a, &login("steam://nope"));
+        assert!(a.meta.has_login && !a.meta.has_totp);
+        keep_login(&mut a, &login("otpauth://totp/Roblox:me?secret=JBSWY3DPEHPK3PXP"));
+        keep_login(&mut a, &login("MFRGG"));
+        assert_eq!(a.totp_secret.as_deref(), Some("JBSWY3DPEHPK3PXP"));
+        let d = VaultData { accounts: vec![a], ..Default::default() };
+        assert_eq!(login_info(&d, &login("x")).account_id.as_deref(), Some("a"));
     }
 
     #[test]

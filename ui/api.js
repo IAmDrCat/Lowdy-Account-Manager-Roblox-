@@ -94,6 +94,13 @@ accounts.forEach((a, i) => {
   a.robuxHistory = Array.from({ length: 10 }, (_, k) => [now - (9 - k) * 3600000, Math.max(0, Math.round(base * (0.6 + 0.05 * k) + (k % 3) * 40))]);
 });
 let unlocked = false;
+let bw = 'missing';
+const bwLogins = [
+  { id: 'b1', name: 'Roblox main', username: 'NovaStrike_01', hasTotp: true, accountId: 'a1' },
+  { id: 'b2', name: 'Roblox', username: 'farm_delta', hasTotp: false, accountId: 'a5' },
+  { id: 'b3', name: 'roblox.com', username: 'farm_echo', hasTotp: false, accountId: null },
+  { id: 'b4', name: 'roblox.com (old)', username: 'old_account_2016', hasTotp: false, accountId: null },
+];
 let exists = true;
 const servers = Array.from({ length: 24 }, (_, i) => ({ id: crypto.randomUUID?.() || uid(), maxPlayers: 12, playing: Math.max(1, 12 - Math.floor(i / 2)), fps: 59.8 - i * 0.3, ping: 40 + i * 9 }));
 const changed = () => setTimeout(() => emit('data-changed'), 10);
@@ -170,6 +177,20 @@ async function demo(cmd, a) {
     case 'relogin_account': { const x = accounts.find((y) => y.id === a.id); if (x) { x.sessionOk = true; } changed(); return null; }
     case 'save_passkey': { const x = byId(a.id); if (x) x.passkeyId = 'demo'; changed(); return null; }
     case 'login_passkey': { const x = byId(a.id); if (!x) throw 'Not available in the browser preview. Run the Lowdy app to use this.'; x.sessionOk = true; x.passkeyId = 'demo'; changed(); return x; }
+    case 'bitwarden_status': return { status: bw, email: bw === 'locked' ? 'you@example.com' : null, server: null };
+    case 'bitwarden_install': bw = 'unauthenticated'; return null;
+    case 'bitwarden_login': bw = 'locked'; return demo('bitwarden_status');
+    case 'bitwarden_read': if (a.password === 'wrong') throw 'Bitwarden: Invalid master password.'; return bwLogins;
+    case 'bitwarden_sign_in': {
+      await new Promise((r) => setTimeout(r, 900));
+      const l = bwLogins.find((x) => x.id === a.id);
+      if (l.id === 'b4') return { result: 'failed', username: l.username, message: 'Incorrect username or password.' };
+      const x = byId(l.accountId);
+      if (x) { x.sessionOk = true; changed(); return { result: 'updated', username: l.username, message: '' }; }
+      accounts.push(mk(accounts.length + 1, l.username, l.username)); changed();
+      return { result: 'added', username: l.username, message: '' };
+    }
+    case 'bitwarden_done': return null;
     case 'forget_login': { const x = accounts.find((y) => y.id === a.id); if (x) x.hasLogin = false; changed(); return null; }
     case 'open_payouts': throw 'Opens in the Lowdy app. This is a browser preview.';
     case 'test_notification': return null;

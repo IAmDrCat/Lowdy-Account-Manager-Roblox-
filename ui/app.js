@@ -637,6 +637,7 @@ function viewAccounts() {
           <button class="btn ghost" data-act="add-passkey">${icon('shield')} Windows passkey</button>
           <button class="btn ghost" data-act="add-login">${icon('key')} Username &amp; password</button>
           <button class="btn ghost" data-act="add-cookie">${icon('key')} Paste a cookie</button>
+          <button class="btn ghost" data-act="import-bitwarden">${icon('lock')} Import from Bitwarden</button>
           <button class="btn ghost" data-act="import-ram">${icon('upload')} Import from RAM</button>
         </div>
       </div>`;
@@ -906,6 +907,7 @@ function viewSettings() {
 
     <section class="panel">
       <h3>${icon('upload')} Import</h3>
+      <div class="set-row"><div><b>Bitwarden</b><p class="muted small">Find the Roblox logins in your Bitwarden vault and sign in to the ones you pick.</p></div><button class="btn ghost sm" data-act="import-bitwarden">Import logins</button></div>
       <div class="set-row"><div><b>Roblox Account Manager</b><p class="muted small">Import AccountData.json from ic3w0lf's RAM, including aliases, descriptions and groups.</p></div><button class="btn ghost sm" data-act="import-ram">Import file</button></div>
       <div class="set-row"><div><b>Cookies</b><p class="muted small">Paste text containing .ROBLOSECURITY cookies, one or many.</p></div><button class="btn ghost sm" data-act="import-cookies">Paste cookies</button></div>
     </section>
@@ -1193,6 +1195,166 @@ async function importCookies() {
   reportImport(r);
 }
 
+/** Import Roblox logins from Bitwarden: set it up if needed, unlock, choose, sign in. */
+async function importBitwarden() {
+  if (S.importing) return;
+  S.importing = true;
+  try {
+    const logins = await openBitwarden();
+    if (!logins) return;
+    if (!logins.length) return toast("No Roblox logins found in Bitwarden. Lowdy looks for logins whose website is roblox.com.", 'error', 8000);
+    const v = await pickLogins(logins);
+    if (v) await signInLogins(logins.filter((l) => v['login-' + l.id]), v.remember);
+  } finally {
+    S.importing = false;
+    api('bitwarden_done').catch(() => {});
+  }
+}
+
+/** Get to an unlocked vault. Returns the Roblox logins in it, or null if cancelled. */
+async function openBitwarden() {
+  for (;;) {
+    toast('Checking Bitwarden…', 'info', 1500);
+    const st = await run(() => api('bitwarden_status'));
+    if (!S.snap) return null; // Lowdy was locked meanwhile
+    try {
+      if (st.status === 'missing') {
+        const v = await modal({
+          title: 'Set up Bitwarden',
+          body: `<p class="muted small">Lowdy reads your vault through Bitwarden's official command-line tool, which isn't on this PC yet. Lowdy can install it with Windows' own installer (winget). A terminal window opens while it installs.</p>
+            <p class="muted small">Prefer to do it yourself? Run <code>winget install Bitwarden.CLI</code>, then come back here.</p>`,
+          confirm: 'Install',
+        });
+        if (!v) return null;
+        await api('bitwarden_install');
+        if ((await api('bitwarden_status')).status === 'missing') toast("Bitwarden's tool still isn't installed.", 'error', 6000);
+      } else if (st.status === 'unauthenticated') {
+        const v = await modal({
+          title: 'Sign in to Bitwarden',
+          body: `<p class="muted small">A terminal window opens where Bitwarden asks for your email, master password and any code. You type them into Bitwarden's own tool. You only do this once on this PC.</p>
+            <label>Where is your vault?<select name="region">
+              <option value="https://bitwarden.com">bitwarden.com</option>
+              <option value="https://vault.bitwarden.eu">bitwarden.eu</option>
+              <option value="">My own server</option></select></label>
+            <label hidden>Server address<input name="server" placeholder="https://vault.example.com"></label>`,
+          confirm: 'Open sign-in window',
+          onOpen: (form) => {
+            const own = form.server.closest('label');
+            const known = [...form.region.options].map((o) => o.value);
+            if (st.server) {
+              form.region.value = known.includes(st.server) ? st.server : '';
+              if (!form.region.value) form.server.value = st.server;
+            }
+            const sync = () => { own.hidden = !!form.region.value; form.server.required = !own.hidden; };
+            form.region.onchange = sync;
+            sync();
+          },
+        });
+        if (!v) return null;
+        await api('bitwarden_login', { server: v.region || v.server });
+      } else {
+        const v = await modal({
+          title: 'Unlock Bitwarden',
+          body: `<p class="muted small">${st.email ? `Signed in as ${esc(st.email)}. ` : ''}Lowdy passes your master password to Bitwarden's tool and doesn't save it. It only asks for Roblox logins, then locks the vault again.</p>
+            <label>Bitwarden master password<input type="password" name="pw" autocomplete="off" required autofocus></label>`,
+          confirm: 'Unlock',
+        });
+        if (!v) return null;
+        toast('Reading your Roblox logins…', 'info', 5000);
+        return await api('bitwarden_read', { password: v.pw });
+      }
+    } catch (e) {
+      if (!S.snap) return null;
+      toast(errText(e), 'error', 6000); // and ask again
+    }
+  }
+}
+
+function pickLogins(logins) {
+  const row = (l) => {
+    const a = acct(l.accountId);
+    const works = a && a.sessionOk !== false;
+    return `<label class="import-row"><input type="checkbox" name="login-${esc(l.id)}" ${works ? '' : 'checked'}>
+      <span class="grow"><b>${esc(l.username)}</b><span class="muted small">${esc(l.name)}</span></span>
+      ${a ? `<span class="pill ${works ? 'ok' : 'warn'}">${works ? 'Already in Lowdy' : 'Signed out'}</span>` : ''}</label>`;
+  };
+  return modal({
+    title: `${logins.length} Roblox login${logins.length === 1 ? '' : 's'} in Bitwarden`,
+    wide: true,
+    body: `<p class="muted small">Lowdy signs in to the ones you pick, one at a time with a short pause between them. If Roblox wants a 2-step code or a human check, a Roblox window opens for you to finish it.</p>
+      <div class="import-list">${logins.map(row).join('')}</div>
+      <label class="check-row"><input type="checkbox" name="remember"> Also save passwords and 2-step keys in Lowdy's encrypted vault (lets Lowdy sign in again when a session expires)</label>`,
+    confirm: 'Sign in to selected',
+    onOpen: (form) => {
+      const btn = $('button[type=submit]', form);
+      const count = () => {
+        const n = $$('.import-list input:checked', form).length;
+        btn.disabled = !n;
+        btn.textContent = n ? `Sign in to ${n}` : 'Pick at least one';
+      };
+      form.addEventListener('change', count);
+      count();
+    },
+  });
+}
+
+async function signInLogins(logins, remember) {
+  let stopped = false;
+  let form = null;
+  const closed = modal({
+    title: 'Signing in',
+    wide: true,
+    confirm: null,
+    cancel: 'Stop',
+    body: `<p class="muted small" data-note>If a Roblox window opens, finish the check there. Close that window to skip the account.</p>
+      <div class="import-list">${logins.map((l) => `<div class="import-row"><span class="grow"><b>${esc(l.username)}</b><span class="muted small"></span></span><span class="pill">Waiting</span></div>`).join('')}</div>`,
+    onOpen: (f) => (form = f),
+  }).then(() => {
+    stopped = true;
+    api('bitwarden_done').catch(() => {}); // a sign-in still waiting its turn is called off
+  });
+  const show = (i, kind, label, detail = '') => {
+    const r = $$('.import-row', form)[i];
+    if (!r) return;
+    $('.pill', r).className = `pill ${kind}`;
+    $('.pill', r).textContent = label;
+    $('.muted', r).textContent = detail;
+    r.scrollIntoView({ block: 'nearest' });
+  };
+  let done = 0;
+  let failed = 0;
+  let note = '';
+  for (let i = 0; i < logins.length && !stopped; i++) {
+    show(i, 'info', 'Signing in…');
+    S.lastActivity = Date.now(); // don't auto-lock half way
+    let r;
+    try {
+      r = await api('bitwarden_sign_in', { id: logins[i].id, remember: !!remember });
+    } catch (e) {
+      r = { result: 'failed', message: errText(e) };
+    }
+    if (!S.snap) return; // Lowdy was locked
+    if (r.result === 'added' || r.result === 'updated') {
+      done++;
+      show(i, 'ok', r.result === 'added' ? 'Added' : 'Signed in', r.username === logins[i].username ? '' : r.username);
+    } else if (!stopped) {
+      failed++;
+      show(i, 'bad', 'Not signed in', r.message);
+    }
+    if (r.result === 'limited') {
+      note = 'Roblox is limiting sign-ins, so Lowdy stopped. Wait a while, then import the rest.';
+      break;
+    }
+  }
+  const summary = `${done} account${done === 1 ? '' : 's'} signed in${failed ? `, ${failed} not` : ''}.`;
+  if (stopped) return toast(`Import stopped. ${summary}`, 'info', 6000);
+  $$('.import-row .pill', form).filter((p) => p.textContent === 'Waiting').forEach((p) => (p.textContent = 'Not tried'));
+  $('h3', form).textContent = 'Import finished';
+  $('[data-note]', form).textContent = note ? `${summary} ${note}` : summary;
+  $('[data-m=cancel]', form).textContent = 'Done';
+  await closed;
+}
+
 function reportImport(r) {
   if (!r) return;
   toast(`Imported: ${r.added} new, ${r.updated} updated${r.failed.length ? `, ${r.failed.length} failed` : ''}.`, r.failed.length ? 'error' : 'success', 7000);
@@ -1300,6 +1462,7 @@ function palette() {
     ...Object.entries(TITLES).map(([v, l]) => ({ label: `Go to ${l}`, icon: 'chevron', run: () => go(v) })),
     { label: 'Add account (log in)', icon: 'plus', run: addBrowser },
     { label: 'Add account with Windows passkey', icon: 'shield', run: addPasskey },
+    { label: 'Import logins from Bitwarden', icon: 'lock', run: importBitwarden },
     { label: 'Add account with cookie', icon: 'key', run: addCookie },
     { label: 'Launch selected accounts', icon: 'play', run: () => launch([...S.selected]) },
     { label: 'Select all visible accounts', icon: 'check', run: () => { visibleAccounts().forEach((a) => S.selected.add(a.id)); renderAll(); } },
@@ -1437,6 +1600,7 @@ const actions = {
   },
   'clear-totp': () => run(() => api('clear_totp', { id: S.drawer }), '2FA key removed'),
   'import-cookies': importCookies,
+  'import-bitwarden': importBitwarden,
   'import-ram': async () => reportImport(await run(() => api('import_ram'))),
   'new-folder': () => folderDialog(),
   lock: lockNow,

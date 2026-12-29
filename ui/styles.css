@@ -542,6 +542,14 @@ body[data-theme=mono] .tag.on, body[data-theme=mono] .count.live { color: #0a0a0
 .lock-reset { margin-top: 2px; font-size: 12px; color: var(--muted); }
 .lock-reset:hover { color: var(--text-2); }
 
+/* Bitwarden import */
+.import-list { max-height: min(340px, 45vh); overflow-y: auto; border: 1px solid var(--line); border-radius: var(--radius); background: var(--surface); }
+.modal .import-row { display: flex; flex-direction: row; align-items: center; gap: 10px; min-height: 48px; padding: 7px 12px; font-size: 13px; font-weight: 400; color: var(--text); }
+.import-row + .import-row { border-top: 1px solid var(--line); }
+.import-row .grow { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; overflow-wrap: anywhere; }
+.import-row b { font-weight: 550; }
+.modal label[hidden] { display: none; }
+
 /* update banner */
 #update { position: fixed; left: 50%; bottom: 18px; transform: translateX(-50%); z-index: 90; display: flex; align-items: center; gap: 12px; width: min(560px, calc(100vw - 36px)); padding: 12px 14px; border-radius: 12px; background: var(--surface-3); border: 1px solid var(--accent-line, var(--line-2)); box-shadow: var(--shadow); }
 #update[hidden] { display: none; }
