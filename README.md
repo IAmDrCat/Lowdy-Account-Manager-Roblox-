@@ -11,6 +11,8 @@ It's a from-scratch alternative to ic3w0lf's Roblox Account Manager with a moder
 - Add accounts by logging in through a private Roblox window (Lowdy never sees your password), by pasting a `.ROBLOSECURITY` cookie, by bulk-pasting cookies, or by importing `AccountData.json` from the original Roblox Account Manager (aliases, descriptions and groups come along).
 - Windows passkeys: *Save Windows passkey* on an account adds a passkey to the Windows passkey manager (Windows Hello), and *Add account > Windows passkey* signs in with one. Needs Windows 10 1903 or later with a Windows Hello PIN. Roblox usually wants to check it's you before it adds a passkey; its own sign-in window opens for that.
 - Live dashboard: avatar, online / in-game / Studio status, the game each account is in, Robux, Premium, and session health.
+- Logins stay fresh: Roblox replaces each session every few hours to days, and Lowdy saves the new one as soon as it arrives.
+- Play time per account and per game.
 - Folders (drag accounts onto them), tags, colors, favorites, aliases, notes, custom drag-to-reorder.
 - Instant search across names, tags, notes and IDs, plus filters (In game, Online, Running, Auto-rejoin, Expired) and sorting.
 - Multi-select (click, Ctrl-click, Shift-click, Ctrl+A) with bulk launch, move, tag, auto-rejoin, check and remove.
@@ -21,10 +23,13 @@ It's a from-scratch alternative to ic3w0lf's Roblox Account Manager with a moder
 - One destination bar understands place IDs, game links, `games/start?placeId=…&gameInstanceId=…`, private server links, new `roblox.com/share?code=…` links, profile links and `@username` (follow a user).
 - Mass launch with a configurable delay; each Roblox process is matched to its account.
 - Multi-Roblox (several clients at once), window titles renamed to the account name, optional low CPU priority.
-- Arrange all Roblox windows into a grid with one click.
+- Arrange all Roblox windows into a grid, minimize them all, or bring one account's window to the front.
+- *Bring selected here* sends the selected accounts to the server another of your accounts is playing in.
+- Presets: a saved group of accounts plus a destination, launched from the sidebar or the command palette.
+- Optional frame rate limit (Roblox's own maximum frame rate setting), so many clients use less of your PC, and an experimental fix for clients that show error 773 on teleport.
 
 **Auto-rejoin**
-- Relaunches clients that close or crash, with backoff.
+- Relaunches clients that close or crash, with backoff, and keeps trying through internet drops and Roblox updates.
 - Detects disconnects (kicked, error 277, frozen) using Roblox presence and restarts the client after N minutes out of a game.
 - Falls back to a fresh server if the original one keeps failing.
 
@@ -45,7 +50,7 @@ It's a from-scratch alternative to ic3w0lf's Roblox Account Manager with a moder
 - Updates are signed, and Lowdy refuses any update that isn't signed with the project's key.
 
 **Quality of life**
-- Command palette (`Ctrl+K`), live session timers, activity log and launch history, system tray (keep running in the background), accent colors and compact mode.
+- Command palette (`Ctrl+K`), live session timers and memory use, activity log and launch history, system tray (keep running in the background), start with Windows, accent colors and compact mode.
 
 ## Build and run (Windows 10/11)
 

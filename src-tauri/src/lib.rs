@@ -36,6 +36,15 @@ pub fn run() {
             // Clear any throwaway sign-in profiles left over from a previous run.
             let _ = std::fs::remove_dir_all(dir.join("tmp-login"));
             app.manage(AppState::new(Vault::new(&dir)));
+            // Roblox replaces sessions from time to time; keep the new ones.
+            let handle = app.handle().clone();
+            app.state::<AppState>().rbx.on_rotate(move |old, new| handle.state::<AppState>().cookie_replaced(old, new));
+            // Started by Windows: stay in the tray, unless a password is needed.
+            if std::env::args().any(|a| a == "--hidden") && !app.state::<AppState>().vault.lock().unwrap().needs_password() {
+                if let Some(w) = app.get_webview_window("main") {
+                    let _ = w.hide();
+                }
+            }
             app.manage(updater::UpdateState::default());
 
             let show = MenuItem::with_id(app, "show", "Open Lowdy", true, None::<&str>)?;
@@ -117,6 +126,7 @@ pub fn run() {
             commands::set_game_favorite,
             commands::remove_game,
             commands::search_games,
+            commands::refresh_games,
             commands::list_servers,
             commands::launch,
             commands::cancel_launches,
@@ -124,6 +134,8 @@ pub fn run() {
             commands::close_all_roblox,
             commands::clear_sessions,
             commands::tile_windows,
+            commands::minimize_windows,
+            commands::focus_session,
             commands::refresh_presence,
             commands::open_external,
             commands::update_settings,

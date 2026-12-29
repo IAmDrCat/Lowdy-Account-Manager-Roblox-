@@ -30,7 +30,7 @@ impl Target {
 
     pub fn describe(&self) -> String {
         match self {
-            Target::Place { place_id, job_id: Some(j) } => format!("Place {place_id} · server {}", &j[..j.len().min(8)]),
+            Target::Place { place_id, job_id: Some(j) } => format!("Place {place_id} · server {}", short_job(j)),
             Target::Place { place_id, .. } => format!("Place {place_id}"),
             Target::Private { place_id, .. } => format!("Private server · place {place_id}"),
             Target::Follow { user_id, username } => format!("Following {}", username.clone().unwrap_or_else(|| user_id.to_string())),
@@ -47,6 +47,15 @@ impl Target {
     }
 }
 
+/// First part of a server id, for labels.
+pub fn short_job(job: &str) -> String {
+    job.chars().take(8).collect()
+}
+
+pub fn is_job_id(s: &str) -> bool {
+    uuid::Uuid::try_parse(s).is_ok() && s.len() == 36
+}
+
 fn cap(re: &str, s: &str) -> Option<String> {
     Regex::new(re).ok()?.captures(s).and_then(|c| c.get(1)).map(|m| m.as_str().to_string())
 }
@@ -59,7 +68,9 @@ enum Parsed {
 }
 
 fn parse(input: &str) -> Option<Parsed> {
-    let s = input.trim();
+    // Links copied from chats and ro.blox.com wrap the real one in %-encoding.
+    let decoded = if input.to_ascii_lowercase().contains("%3d") { urlencoding::decode(input).map(|d| d.into_owned()).unwrap_or_else(|_| input.into()) } else { input.into() };
+    let s = decoded.trim();
     if s.is_empty() {
         return None;
     }
@@ -88,6 +99,12 @@ fn parse(input: &str) -> Option<Parsed> {
     if let Some(p) = place.and_then(|p| p.parse::<u64>().ok()) {
         if let Some(code) = cap(r"(?i)privateServerLinkCode=([\w-]+)", s) {
             return Some(Parsed::Done(Target::Private { place_id: p, link_code: Some(code), access_code: None }));
+        }
+        if let Some(code) = cap(r"(?i)[?&]linkCode=([\w-]+)", s) {
+            return Some(Parsed::Done(Target::Private { place_id: p, link_code: Some(code), access_code: None }));
+        }
+        if let Some(code) = cap(r"(?i)[?&]accessCode=([\w-]+)", s) {
+            return Some(Parsed::Done(Target::Private { place_id: p, link_code: None, access_code: Some(code) }));
         }
         let job = cap(r"(?i)(?:gameInstanceId|jobId|gameId)=([0-9a-fA-F-]{36})", s);
         return Some(Parsed::Done(Target::Place { place_id: p, job_id: job }));
@@ -146,10 +163,15 @@ fn find_u64(v: &Value, key: &str) -> Option<u64> {
     }
 }
 
-/// Build the roblox-player: URI the Roblox launcher understands.
-pub fn launch_uri(ticket: &str, target: &Target) -> String {
+pub fn new_tracker() -> String {
     let mut rng = rand::thread_rng();
-    let tracker = format!("{}{}", rng.gen_range(100000..130000u32), rng.gen_range(100000..900000u32));
+    format!("{}{}", rng.gen_range(100000..130000u32), rng.gen_range(100000..900000u32))
+}
+
+/// Build the roblox-player: URI the Roblox launcher understands.
+/// `tracker` is a random id that ends up on the client's command line, which is
+/// how Lowdy tells which client belongs to which account.
+pub fn launch_uri(ticket: &str, target: &Target, tracker: &str) -> String {
     let launch_time = now_ms();
     let base = "https://assetgame.roblox.com/game/PlaceLauncher.ashx";
     let launcher_url = match target {
@@ -212,11 +234,21 @@ mod tests {
         assert!(matches!(parse("@builderman"), Some(Parsed::Username(n)) if n == "builderman"));
         assert!(matches!(parse("https://www.roblox.com/share?code=abc123&type=Server"), Some(Parsed::Share { .. })));
         assert!(parse("hello world!!").is_none());
+        assert_eq!(
+            done("https://ro.blox.com/Ebh5?af_dp=roblox%3A%2F%2FplaceId%3D123%26gameInstanceId%3D0f1e2d3c-1111-2222-3333-444455556666"),
+            Target::Place { place_id: 123, job_id: Some("0f1e2d3c-1111-2222-3333-444455556666".into()) }
+        );
+        assert_eq!(done("roblox://placeId=5&linkCode=AB_1"), Target::Private { place_id: 5, link_code: Some("AB_1".into()), access_code: None });
+        assert!(is_job_id("0f1e2d3c-1111-2222-3333-444455556666"));
+        assert!(!is_job_id("nope") && !is_job_id("0f1e2d3c1111222233334444555566660000"));
+        // Must not panic on text that isn't one byte per letter.
+        assert_eq!(short_job("ééééééééé"), "éééééééé");
     }
 
     #[test]
     fn builds_uri() {
-        let u = launch_uri("TICKET", &Target::Place { place_id: 5, job_id: None });
+        let u = launch_uri("TICKET", &Target::Place { place_id: 5, job_id: None }, "123456789012");
+        assert!(u.contains("browsertrackerid:123456789012"));
         assert!(u.starts_with("roblox-player:1+launchmode:play+gameinfo:TICKET+"));
         assert!(u.contains("RequestGame%26") || u.contains("RequestGame&"));
         assert!(u.contains("placeId%3D5"));

@@ -10,10 +10,23 @@ use tauri_plugin_notification::NotificationExt;
 
 type HmacSha1 = Hmac<Sha1>;
 
+/// The bare key from what people paste: the key itself or a whole otpauth:// link.
+pub fn totp_secret(input: &str) -> String {
+    let s = input.trim();
+    if s.to_ascii_lowercase().starts_with("otpauth:") {
+        if let Some(q) = s.split_once('?').map(|x| x.1) {
+            if let Some(v) = q.split('&').find_map(|kv| kv.split_once('=').filter(|(k, _)| k.eq_ignore_ascii_case("secret")).map(|x| x.1)) {
+                return v.to_string();
+            }
+        }
+    }
+    s.to_string()
+}
+
 /// Current 6-digit TOTP code for a base32 secret (RFC 6238, 30s step).
 /// Used only to show the person a code to type — never auto-submitted.
 pub fn totp_now(secret_b32: &str) -> Res<(String, u64)> {
-    let cleaned: String = secret_b32.chars().filter(|c| !c.is_whitespace() && *c != '-').collect();
+    let cleaned: String = totp_secret(secret_b32).chars().filter(|c| !c.is_whitespace() && !matches!(c, '-' | '=')).collect();
     let key = base32::decode(base32::Alphabet::Rfc4648 { padding: false }, &cleaned.to_uppercase())
         .filter(|k| !k.is_empty())
         .ok_or_else(|| crate::error::AppError::Msg("That doesn't look like a valid authenticator key.".into()))?;
@@ -62,25 +75,47 @@ pub fn event(app: &AppHandle, title: &str, body: &str) {
     let settings = app.state::<AppState>().settings();
     let (t, b) = (title.to_string(), body.to_string());
     tauri::async_runtime::spawn(async move {
-        discord(&settings, &format!("**{t}** — {b}")).await;
+        let _ = discord(&settings, &format!("**{t}**: {b}")).await;
     });
 }
 
 /// Post a message to the user's Discord webhook, if configured.
-pub async fn discord(settings: &Settings, content: &str) {
+pub async fn discord(settings: &Settings, content: &str) -> Res<()> {
     if !settings.discord_enabled {
-        return;
+        return Ok(());
     }
     let url = settings.discord_webhook.trim();
-    if !url.starts_with("https://discord.com/api/webhooks/") && !url.starts_with("https://discordapp.com/api/webhooks/") {
-        return;
+    let ok = ["", "ptb.", "canary."].iter().any(|h| url.starts_with(&format!("https://{h}discord.com/api/webhooks/")))
+        || url.starts_with("https://discordapp.com/api/webhooks/");
+    if !ok {
+        return fail("That isn't a Discord webhook URL. It should start with https://discord.com/api/webhooks/");
     }
-    let client = reqwest::Client::new();
-    let _ = client
+    let resp = reqwest::Client::new()
         .post(url)
-        .json(&serde_json::json!({ "content": content, "username": "Lowdy" }))
+        .timeout(std::time::Duration::from_secs(15))
+        // Names can contain @everyone; never let an alert ping people.
+        .json(&serde_json::json!({ "content": content, "username": "Lowdy", "allowed_mentions": { "parse": [] } }))
         .send()
-        .await;
+        .await
+        .map_err(|e| crate::error::AppError::Http(e.without_url()))?;
+    if !resp.status().is_success() {
+        return fail(format!("Discord refused the message (HTTP {}). Check the webhook URL.", resp.status().as_u16()));
+    }
+    Ok(())
 }
 
 use tauri::Manager;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_pasted_totp_keys() {
+        assert_eq!(totp_secret("otpauth://totp/Roblox:me?secret=JBSWY3DPEHPK3PXP&issuer=Roblox"), "JBSWY3DPEHPK3PXP");
+        for s in ["JBSWY3DPEHPK3PXP", "jbsw y3dp ehpk 3pxp", "MFRGG===", "otpauth://totp/x?issuer=a&secret=MFRGG%3D%3D%3D".trim_end_matches("%3D%3D%3D")] {
+            assert!(totp_now(s).is_ok(), "{s}");
+        }
+        assert!(totp_now("not a key!").is_err());
+    }
+}

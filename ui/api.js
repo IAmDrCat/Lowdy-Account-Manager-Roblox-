@@ -52,7 +52,7 @@ const accounts = [
 ];
 const presence = {
   a1: { userPresenceType: 1, lastLocation: 'Website', userId: accounts[0].userId },
-  a2: { userPresenceType: 2, lastLocation: 'Adventure game', userId: accounts[1].userId },
+  a2: { userPresenceType: 2, placeId: 1000000001, gameId: '0f1e2d3c-1111-2222-3333-444455556666', lastLocation: 'Adventure game', userId: accounts[1].userId },
   a3: { userPresenceType: 2, lastLocation: 'Adventure game', userId: accounts[2].userId },
   a4: { userPresenceType: 0, userId: accounts[3].userId },
   a7: { userPresenceType: 2, lastLocation: 'Pet game', userId: accounts[6].userId },
@@ -62,10 +62,10 @@ const bf = { kind: 'place', placeId: 1000000001, jobId: null };
 const sess = (id, label, extra) => ({ accountId: id, label, target: bf, targetLabel: 'Adventure game', pid: null, status: 'running', startedAt: now - 47 * min, restarts: 0, lastInGame: now, location: 'Adventure game', nextRejoinAt: null, message: null, ...extra });
 let sessions = {
   sessions: [
-    sess('a2', 'farm_alpha', { pid: 14212 }),
-    sess('a3', 'farm_bravo', { pid: 15880, startedAt: now - 3 * 60 * min, restarts: 2 }),
+    sess('a2', 'farm_alpha', { pid: 14212, memoryMb: 925 }),
+    sess('a3', 'farm_bravo', { pid: 15880, memoryMb: 1100, startedAt: now - 3 * 60 * min, restarts: 2 }),
     sess('a4', 'farm_charlie', { status: 'rejoining', nextRejoinAt: now + 18_000, location: null, restarts: 1 }),
-    sess('a7', 'hunter_x', { pid: 9120, target: { kind: 'place', placeId: 1000000002 }, targetLabel: 'Pet game', location: 'Pet game', startedAt: now - 12 * min }),
+    sess('a7', 'hunter_x', { pid: 9120, memoryMb: 850, target: { kind: 'place', placeId: 1000000002 }, targetLabel: 'Pet game', location: 'Pet game', startedAt: now - 12 * min }),
   ],
   untracked: 0,
 };
@@ -79,7 +79,7 @@ const history = accounts.slice(0, 6).map((a, i) => ({ at: now - i * 37 * min, ac
 let settings = {
   multiRoblox: true, launchDelaySecs: 8, renameWindows: true, lowPriority: false, autoRejoin: true, rejoinOnDisconnect: true,
   rejoinAfterMinutes: 3, autoLockMinutes: 0, minimizeToTray: false, presenceIntervalSecs: 45, accent: '#e5396b', theme: 'raspberry', density: 'comfortable', view: 'grid', lastTarget: '',
-  notifications: true, discordWebhook: '', discordEnabled: false, autoUpdate: true,
+  notifications: true, discordWebhook: '', discordEnabled: false, autoUpdate: true, fpsLimit: 0, teleportFix: false, minimizeClients: false, startWithWindows: false,
 };
 let presets = [
   { id: 'p1', name: 'Farm squad → Adventure game', accountIds: ['a2', 'a3', 'a4', 'a5'], target: bf, targetLabel: 'Adventure game', tile: true },
@@ -88,6 +88,7 @@ let presets = [
 // enrich demo accounts with history + flags
 accounts.forEach((a, i) => {
   a.hasTotp = a.id === 'a1';
+  a.playSecs = [5400, 412000, 388000, 260000, 91000, 7200, 45000, 0, 0][i];
   a.needsAttention = a.id === 'a5';
   const base = a.robux || 0;
   a.robuxHistory = Array.from({ length: 10 }, (_, k) => [now - (9 - k) * 3600000, Math.max(0, Math.round(base * (0.6 + 0.05 * k) + (k % 3) * 40))]);
@@ -107,8 +108,10 @@ async function demo(cmd, a) {
     case 'vault_lock': unlocked = false; return { exists, unlocked, mode: 'os', osProtectionAvailable: true };
     case 'reset_vault': exists = false; unlocked = false; return { exists, unlocked, mode: null, osProtectionAvailable: true };
     case 'get_snapshot':
-      return { accounts: [...accounts].sort((x, y) => x.order - y.order), folders, games, settings, history, logs, sessions, presence, presets, version: '1.0.0 (demo)' };
-    case 'save_preset': { const p = { id: uid(), name: a.name, accountIds: a.accountIds, target: a.target, targetLabel: a.targetLabel, tile: a.tile }; presets.push(p); changed(); return p; }
+      return { accounts: [...accounts].sort((x, y) => x.order - y.order), folders, games, settings, history, logs, sessions, presence, presets, version: "1.3.0 (demo)" };
+    case 'save_preset': { const old = presets.find((p) => p.id === a.id); if (old) { Object.assign(old, { name: a.name, accountIds: a.accountIds, target: a.target, targetLabel: a.targetLabel, tile: a.tile }); changed(); return old; } const p = { id: uid(), name: a.name, accountIds: a.accountIds, target: a.target, targetLabel: a.targetLabel, tile: a.tile }; presets.push(p); changed(); return p; }
+    case 'refresh_games': case 'focus_session': return null;
+    case 'minimize_windows': return 3;
     case 'delete_preset': presets.splice(presets.findIndex((p) => p.id === a.id), 1); changed(); return null;
     case 'run_preset': { const p = presets.find((x) => x.id === a.id); if (p) await demo('launch', { ids: p.accountIds, target: p.target, targetLabel: p.targetLabel }); return p ? p.accountIds.length : 0; }
     case 'set_totp': { const x = byId(a.id); if (x) x.hasTotp = true; changed(); return null; }

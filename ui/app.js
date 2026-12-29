@@ -25,6 +25,7 @@ function ago(t) {
   if (h) return `${h}h ago`;
   return `${m}m ago`;
 }
+const fmtMem = (mb) => (mb == null ? '—' : mb >= 1024 ? (mb / 1024).toFixed(1) + ' GB' : mb + ' MB');
 const clock = (t) => new Date(t).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
 
 function sparkline(pts, w = 200, h = 40) {
@@ -40,7 +41,7 @@ function sparkline(pts, w = 200, h = 40) {
 }
 
 function cookieAge(a) {
-  const base = a.addedAt || a.lastChecked;
+  const base = a.loginAt || a.addedAt || a.lastChecked;
   if (!base) return null;
   const days = Math.floor((Date.now() - base) / 86400000);
   return days;
@@ -146,10 +147,14 @@ async function run(fn, ok) {
   }
 }
 
+let closeModal = null;
+
 /** Generic modal. `body` is HTML; resolves with form values or null. */
 function modal({ title, body, confirm = 'Save', danger = false, wide = false, cancel = 'Cancel', onOpen }) {
   return new Promise((resolve) => {
     const root = $('#modal-root');
+    // Only one at a time: opening another cancels the first.
+    closeModal?.();
     root.innerHTML = `
       <div class="modal-backdrop"></div>
       <form class="modal ${wide ? 'wide' : ''}" autocomplete="off">
@@ -162,7 +167,8 @@ function modal({ title, body, confirm = 'Save', danger = false, wide = false, ca
       </form>`;
     root.classList.add('open');
     const form = $('form', root);
-    const close = (v) => { root.classList.remove('open'); root.innerHTML = ''; resolve(v); };
+    const close = (v) => { root.classList.remove('open'); root.innerHTML = ''; closeModal = null; resolve(v); };
+    closeModal = () => close(null);
     $('.modal-backdrop', root).onclick = () => close(null);
     $('[data-m=cancel]', root)?.addEventListener('click', () => close(null));
     // Braces matter: returning false from an on* handler cancels the key press.
@@ -188,6 +194,7 @@ async function refetch() {
   if (!S.status?.unlocked) return;
   try {
     S.snap = await api('get_snapshot');
+    S.selected.forEach((id) => { if (!acct(id)) S.selected.delete(id); });
     applyAppearance();
     renderAll();
   } catch (e) {
@@ -207,8 +214,15 @@ function applyAppearance() {
 
 async function saveSettings(patch) {
   if (!S.snap) return;
-  const next = { ...S.snap.settings, ...patch };
-  S.snap.settings = await run(() => api('update_settings', { settings: next }));
+  // Apply right away, so a second change made before this one is saved builds on it.
+  const next = (S.snap.settings = { ...S.snap.settings, ...patch });
+  try {
+    const saved = await run(() => api('update_settings', { settings: next }));
+    if (S.snap?.settings === next) S.snap.settings = saved;
+  } catch (e) {
+    await refetch(); // show what was really saved
+    throw e;
+  }
   applyAppearance();
 }
 
@@ -335,17 +349,27 @@ async function lockNow() {
   S.snap = null;
   S.selected.clear();
   S.drawer = null;
+  S.target = null;
+  // Leave nothing from the vault behind the lock screen.
+  closeModal?.();
+  for (const id of ['#palette', '#sidebar', '#content', '#drawer', '#bulk', '#toasts']) $(id).innerHTML = '';
+  $('#palette').classList.remove('open');
+  $('#bulk').classList.remove('show');
+  $('#target-input').value = '';
+  $('#job-input').value = '';
+  $('#search').value = S.search = '';
+  document.body.classList.remove('drawer-open');
   renderLock();
 }
 
 // ================================================================== rendering
 
-function renderAll() {
+function renderAll(now = false) {
   if (!S.snap) return;
   renderSidebar();
   renderHeader();
   renderTargetChip();
-  renderContent();
+  renderContent(now);
   renderDrawer();
   renderBulk();
 }
@@ -391,7 +415,7 @@ function renderSidebar() {
       ${S.snap.presets.map((p) => `
         <div class="preset" data-preset="${p.id}">
           <button class="preset-run" data-act="run-preset" title="Launch ${esc(p.name)}">${icon('play')}<span class="grow">${esc(p.name)}</span><span class="count">${p.accountIds.length}</span></button>
-          <button class="icon-btn sm" data-act="del-preset" title="Delete preset">${icon('x')}</button>
+          <button class="icon-btn sm" data-act="edit-preset" title="Edit preset">${icon('more')}</button>
         </div>`).join('')}
     </div>` : ''}
     ${tags.length ? `<div class="side-section">
@@ -414,7 +438,8 @@ function renderHeader() {
   let sub = '';
   if (S.view === 'accounts') {
     const f = S.folder === 'all' ? 'All accounts' : S.folder === 'fav' ? 'Favorites' : S.folder === 'none' ? 'Unsorted' : folderOf(S.folder)?.name || 'Folder';
-    sub = f + (S.tag ? ` · #${S.tag}` : '');
+    const robux = visibleAccounts().reduce((n, a) => n + (a.robux || 0), 0);
+    sub = f + (S.tag ? ` · #${S.tag}` : '') + (robux ? ` · ${fmtNum(robux)} Robux` : '');
   }
   $('#view-title').innerHTML = `<h1>${TITLES[S.view]}</h1>${sub ? `<span class="crumb">${esc(sub)}</span>` : ''}`;
 }
@@ -426,27 +451,54 @@ function renderTargetChip() {
   if (S.resolving) chip.innerHTML = `<span class="spinner"></span>`;
   else if (t) chip.innerHTML = t.game?.iconUrl ? `<img src="${esc(t.game.iconUrl)}" alt="">` : icon(t.target.kind === 'follow' ? 'user' : t.target.kind === 'app' ? 'home' : 'gamepad');
   else chip.innerHTML = icon('link');
-  $('#target-label').textContent = t ? t.label : 'No game selected';
+  $('#target-label').textContent = t ? t.label : S.resolving ? 'Looking it up…' : 'No game selected';
   $('#target-label').classList.toggle('muted', !t);
   const n = S.selected.size;
   const btn = $('#launch-btn');
   btn.innerHTML = `${icon('play')} ${n ? `Launch ${n}` : 'Launch'}`;
-  btn.disabled = !t || !n;
-  btn.title = !t ? 'Pick a game first' : !n ? 'Select accounts to launch' : '';
+  const typed = !!$('#target-input').value.trim();
+  btn.disabled = !(t || typed) || !n;
+  btn.title = !(t || typed) ? 'Pick a game first' : !n ? 'Select accounts to launch' : '';
 }
 
-function renderContent() {
+/** The focused field in `el`, if redrawing would get in the way of using it. */
+function editing(el) {
+  const f = document.activeElement;
+  return el.contains(f) && f.matches('textarea,select,input:not([type=checkbox])') ? f : null;
+}
+
+/** Redraw `el` and put focus, text and cursor back where they were. */
+function redraw(el, html) {
+  const f = el.contains(document.activeElement) ? document.activeElement : null;
+  const fields = 'input,textarea,select,button';
+  const same = (x) => ['name', 'data-act', 'data-setting', 'data-setting-text', 'data-setting-local', 'data-field', 'data-tag', 'data-color', 'data-filter', 'data-job', 'data-place'].every((k) => x.getAttribute(k) === f.getAttribute(k))
+    && x.tagName === f.tagName && x.closest('[data-id]')?.dataset.id === f.closest('[data-id]')?.dataset.id;
+  const typed = f?.matches('textarea,input:not([type=checkbox])') ? { value: f.value, at: f.type === 'number' ? null : [f.selectionStart, f.selectionEnd] } : null;
+  el.innerHTML = html;
+  const next = f && $$(fields, el).find(same);
+  if (!next) return;
+  if (typed) next.value = typed.value;
+  next.focus({ preventScroll: true });
+  if (typed?.at) next.setSelectionRange(...typed.at);
+}
+
+/**
+ * Updates from the background wait while someone is typing or has a list open.
+ * Pass `now` when the redraw is the answer to something they just did.
+ */
+function renderContent(now = false) {
   if (!S.snap) return;
   const el = $('#content');
-  if (el.contains(document.activeElement) && /INPUT|TEXTAREA|SELECT/.test(document.activeElement.tagName) && el.dataset.view === S.view) {
+  if (el.dataset.view === S.view && ((now !== true && (S.pressing || editing(el))) || document.body.classList.contains('dragging'))) {
     el.dataset.dirty = '1';
     return;
   }
   el.dataset.dirty = '';
+  const moved = el.dataset.view !== S.view;
   el.dataset.view = S.view;
   const views = { accounts: viewAccounts, sessions: viewSessions, servers: viewServers, games: viewGames, activity: viewActivity, settings: viewSettings };
-  el.innerHTML = views[S.view]();
-
+  if (moved) el.innerHTML = views[S.view]();
+  else redraw(el, views[S.view]());
 }
 
 // ------------------------------------------------------------------ accounts view
@@ -475,11 +527,12 @@ function visibleAccounts() {
   const by = {
     name: (a, b) => nameOf(a).localeCompare(nameOf(b)),
     robux: (a, b) => (b.robux ?? -1) - (a.robux ?? -1),
+    playtime: (a, b) => (b.playSecs ?? 0) - (a.playSecs ?? 0),
     recent: (a, b) => (b.lastLaunched ?? 0) - (a.lastLaunched ?? 0),
     status: (a, b) => rank(a) - rank(b),
     custom: (a, b) => (b.favorite - a.favorite) || a.order - b.order,
   };
-  const rank = (a) => ({ ingame: 0, launching: 1, queued: 1, rejoining: 1, studio: 2, online: 3, offline: 4, expired: 5 })[statusOf(a).key] ?? 6;
+  const rank = (a) => ({ ingame: 0, launching: 1, queued: 1, rejoining: 1, studio: 2, online: 3, offline: 4, attention: 5, expired: 6 })[statusOf(a).key] ?? 7;
   return list.sort(by[S.sort] || by.custom);
 }
 
@@ -488,13 +541,14 @@ function avatar(a, size = '') {
   const initials = esc(nameOf(a).slice(0, 2).toUpperCase());
   const hue = (a.userId * 47) % 360;
   return `<div class="avatar ${size} st-${st}" style="--h:${hue}">
-    ${a.avatarUrl ? `<img src="${esc(a.avatarUrl)}" alt="" onerror="this.remove()">` : ''}<span>${initials}</span><i class="ring"></i></div>`;
+    ${a.avatarUrl ? `<img src="${esc(a.avatarUrl)}" alt="">` : ''}<span>${initials}</span><i class="ring"></i></div>`;
 }
 
 function sessionBadge(a) {
   const s = sessionOf(a.id);
   if (!s) return '';
-  if (s.status === 'running') return `<span class="run-badge" title="PID ${s.pid ?? '?'}"><i class="live-dot"></i><span data-since="${s.startedAt}">${fmtDur(Date.now() - s.startedAt)}</span></span>`;
+  if (s.status === 'running' && !s.pid) return `<span class="run-badge" title="${esc(s.message)}">${icon('clock')}Opening</span>`;
+  if (s.status === 'running') return `<span class="run-badge" title="PID ${s.pid}"><i class="live-dot"></i><span data-since="${s.startedAt}">${fmtDur(Date.now() - s.startedAt)}</span></span>`;
   if (s.status === 'rejoining') return `<span class="run-badge warn">${icon('rotate')}<span data-until="${s.nextRejoinAt || 0}">…</span></span>`;
   if (s.status === 'queued' || s.status === 'launching') return `<span class="run-badge">${icon('clock')}${s.status === 'queued' ? 'Queued' : 'Starting'}</span>`;
   if (s.status === 'failed') return `<span class="run-badge bad" title="${esc(s.message)}">${icon('alert')}Failed</span>`;
@@ -563,7 +617,7 @@ function viewAccounts() {
       <div class="grow"></div>
       <label class="select-wrap">Sort
         <select data-setting-local="sort">
-          ${[['custom', 'Custom'], ['status', 'Status'], ['name', 'Name'], ['robux', 'Robux'], ['recent', 'Last played']].map(([k, l]) => `<option value="${k}" ${S.sort === k ? 'selected' : ''}>${l}</option>`).join('')}
+          ${[['custom', 'Custom'], ['status', 'Status'], ['name', 'Name'], ['robux', 'Robux'], ['recent', 'Last played'], ['playtime', 'Play time']].map(([k, l]) => `<option value="${k}" ${S.sort === k ? 'selected' : ''}>${l}</option>`).join('')}
         </select>
       </label>
       <div class="seg">
@@ -604,6 +658,7 @@ function sessionTiles(ss) {
     const cls = { running: 'ok', rejoining: 'warn', launching: 'info', queued: '', exited: 'off', failed: 'bad' }[s.status] || '';
     return `<div class="sess-tile ${cls}" data-id="${s.accountId}">
       <div class="sess-top">${a ? avatar(a, 'sm') : ''}<div class="grow"><div class="name">${esc(a ? nameOf(a) : s.label)}</div><div class="handle">${esc(s.location || s.targetLabel)}</div></div>
+        <button class="icon-btn sm" data-act="focus" title="Show window" ${s.pid ? '' : 'disabled'}>${icon('eye')}</button>
         <button class="icon-btn sm danger" data-act="kill" title="Close" ${['exited', 'failed'].includes(s.status) ? 'disabled' : ''}>${icon('power')}</button></div>
       <div class="sess-foot">
         <span class="sess-state">${s.status === 'running' ? '<i class="live-dot"></i>Running' : s.status === 'rejoining' ? 'Rejoining' : s.status[0].toUpperCase() + s.status.slice(1)}</span>
@@ -634,9 +689,10 @@ function viewSessions() {
       <td><div>${esc(s.location || s.targetLabel)}</div>${s.location && s.location !== s.targetLabel ? `<div class="small muted">${esc(s.targetLabel)}</div>` : ''}</td>
       <td class="num">${s.status === 'running' ? `<span data-since="${s.startedAt}">${fmtDur(Date.now() - s.startedAt)}</span>` : '—'}</td>
       <td class="num">${s.restarts || 0}</td>
-      <td class="num mono">${s.pid ?? '—'}</td>
+      <td class="num" title="${s.pid ? `PID ${s.pid}` : ''}">${fmtMem(s.memoryMb)}</td>
       <td><label class="switch sm" title="Auto-rejoin for this account"><input type="checkbox" data-act="toggle-rejoin" ${a?.autoRejoin ? 'checked' : ''}><i></i></label></td>
       <td class="c-act">
+        <button class="icon-btn" data-act="focus" title="Show window" ${s.pid ? '' : 'disabled'}>${icon('eye')}</button>
         <button class="icon-btn" data-act="rejoin-now" title="Relaunch">${icon('rotate')}</button>
         <button class="icon-btn danger" data-act="kill" title="Close client" ${['exited', 'failed'].includes(s.status) ? 'disabled' : ''}>${icon('power')}</button>
       </td></tr>`;
@@ -646,10 +702,12 @@ function viewSessions() {
       ${stat(by('running'), 'Running', 'zap', 'accent')}
       ${stat(by('rejoining') + by('launching') + by('queued'), 'Starting / rejoining', 'rotate')}
       ${stat(ss.reduce((n, s) => n + (s.restarts || 0), 0), 'Auto-rejoins', 'refresh')}
+      ${stat(fmtMem(ss.reduce((n, s) => n + (s.memoryMb || 0), 0) || null), 'Memory in use', 'activity')}
       ${stat(S.snap.sessions.untracked, 'Untracked clients', 'eye')}
     </div>
     <div class="toolbar">
       <button class="btn ghost sm" data-act="tile">${icon('tile')} Arrange windows</button>
+      <button class="btn ghost sm" data-act="minimize-all">${icon('chevron')} Minimize all</button>
       <button class="btn ghost sm" data-act="cancel-queue">${icon('x')} Cancel queue</button>
       <button class="btn ghost sm" data-act="clear-sessions">Clear finished</button>
       <div class="seg"><button class="${S.sessionView !== 'tiles' ? 'on' : ''}" data-act="sess-table" title="Table">${icon('list')}</button><button class="${S.sessionView === 'tiles' ? 'on' : ''}" data-act="sess-tiles" title="Live tiles">${icon('grid')}</button></div>
@@ -661,7 +719,7 @@ function viewSessions() {
       : S.sessionView === 'tiles'
       ? sessionTiles(ss)
       : `<div class="table-wrap"><table class="table">
-        <thead><tr><th>Account</th><th>Status</th><th>Game</th><th class="num">Uptime</th><th class="num">Rejoins</th><th class="num">PID</th><th>Auto-rejoin</th><th></th></tr></thead>
+        <thead><tr><th>Account</th><th>Status</th><th>Game</th><th class="num">Uptime</th><th class="num">Rejoins</th><th class="num">Memory</th><th>Auto-rejoin</th><th></th></tr></thead>
         <tbody>${rows}</tbody></table></div>`}
     ${!S.snap.settings.autoRejoin ? `<div class="note">${icon('alert')} Auto-rejoin is turned off in Settings, so closed clients won't restart.</div>` : ''}`;
 }
@@ -723,7 +781,7 @@ function viewServers() {
 }
 
 const gameIcon = (g, size = '') =>
-  `<div class="game-icon ${size}" style="--h:${(g.placeId * 13) % 360}">${g.iconUrl ? `<img src="${esc(g.iconUrl)}" alt="" onerror="this.remove()">` : ''}<span>${esc((g.name || '?').slice(0, 1))}</span></div>`;
+  `<div class="game-icon ${size}" style="--h:${(g.placeId * 13) % 360}">${g.iconUrl ? `<img src="${esc(g.iconUrl)}" alt="">` : ''}<span>${esc((g.name || '?').slice(0, 1))}</span></div>`;
 
 // ------------------------------------------------------------------ games view
 
@@ -733,6 +791,7 @@ function gameTile(g, mode = 'lib') {
     ${mode === 'lib' ? `<button class="fav ${g.favorite ? 'on' : ''}" data-act="game-fav">${icon('star')}</button>` : ''}
     <div class="gt-name" title="${esc(g.name)}">${esc(g.name)}</div>
     <div class="gt-sub muted">${esc(g.creator || '')}${g.playing != null ? ` · ${short(g.playing)} playing` : ''}</div>
+    ${g.playSecs ? `<div class="gt-sub muted">${fmtDur(g.playSecs * 1000)} played</div>` : ''}
     <div class="gt-actions">
       <button class="btn sm primary grow" data-act="game-target">${icon('play')} Use</button>
       <button class="icon-btn" data-act="servers-for" data-place="${g.placeId || g.rootPlaceId}" title="Servers">${icon('server')}</button>
@@ -809,6 +868,10 @@ function viewSettings() {
       ${sw('multiRoblox', 'Multi-Roblox', 'Run several Roblox clients at the same time. Close Roblox completely before turning this on.')}
       ${num('launchDelaySecs', 'Delay between launches', 'Time between each account when launching several at once.', 2, 120, 'sec')}
       ${sw('renameWindows', 'Name client windows', 'Title each Roblox window with its account name so you can tell them apart.')}
+      ${sw('minimizeClients', 'Minimize clients after launch', 'Each Roblox window minimizes itself once it opens. Handy for accounts you leave running.')}
+      <div class="set-row"><div><b>Frame rate limit</b><p class="muted small">Sets Roblox's own maximum frame rate before each launch. A low limit makes many clients much lighter on your PC. It also applies when you play normally. Turning it off puts your old limit back.</p></div>
+        <select data-setting="fpsLimit">${[...new Set([0, 15, 30, 60, 120, 144, 240, s.fpsLimit || 0])].sort((x, y) => x - y).map((v) => `<option value="${v}" ${(s.fpsLimit || 0) === v ? 'selected' : ''}>${v ? `${v} FPS` : 'Off'}</option>`).join('')}</select></div>
+      ${sw('teleportFix', 'Teleport fix (experimental)', 'Try this if clients show error 773 or swap accounts when a game moves them to another place. It stops clients from sharing one cookie file. Needs Multi-Roblox.')}
       ${sw('lowPriority', 'Low CPU priority', 'Run Roblox clients at below-normal priority so your PC stays responsive.')}
     </section>
 
@@ -828,6 +891,7 @@ function viewSettings() {
         <div class="swatches">${COLORS.map((c) => `<button class="swatch ${s.accent === c ? 'on' : ''}" style="background:${c}" data-accent="${c}"></button>`).join('')}</div></div>
       <div class="set-row"><div><b>Density</b></div>
         <div class="seg text"><button class="${s.density !== 'compact' ? 'on' : ''}" data-act="density-comfortable">Comfortable</button><button class="${s.density === 'compact' ? 'on' : ''}" data-act="density-compact">Compact</button></div></div>
+      ${sw('startWithWindows', 'Start with Windows', 'Lowdy opens in the tray when you sign in to Windows. With a master password, it opens its window so you can unlock it.')}
       ${sw('minimizeToTray', 'Keep running in the tray', 'Closing the window hides Lowdy to the system tray so auto-rejoin keeps working.')}
     </section>
 
@@ -853,7 +917,7 @@ function viewSettings() {
       ${sw('autoUpdate', 'Install updates automatically', "Lowdy checks for new versions on start and every few hours. When this is on, updates install by themselves while no Roblox clients are running. When it's off, you get a banner and choose when.")}
       <div class="set-row"><div><b>Updates</b><p class="muted small">${S.update ? `Lowdy ${esc(S.update.version)} is available.` : 'Check GitHub for a newer version now.'}</p></div>
         <button class="btn ghost sm" data-act="${S.update ? 'install-update' : 'check-update'}">${icon('download')} ${S.update ? 'Restart & update' : 'Check for updates'}</button></div>
-      <p class="muted small">Shortcuts: <kbd>Ctrl</kbd>+<kbd>K</kbd> command palette · <kbd>Ctrl</kbd>+<kbd>A</kbd> select all · <kbd>Ctrl</kbd>+<kbd>F</kbd> search · <kbd>Esc</kbd> clear selection</p>
+      <p class="muted small">Shortcuts: <kbd>Ctrl</kbd>+<kbd>K</kbd> command palette · <kbd>Ctrl</kbd>+<kbd>1</kbd>–<kbd>6</kbd> switch pages · <kbd>Ctrl</kbd>+<kbd>Enter</kbd> launch · <kbd>Ctrl</kbd>+<kbd>A</kbd> select all · <kbd>Ctrl</kbd>+<kbd>F</kbd> search · <kbd>Esc</kbd> clear selection</p>
     </section>
   </div>`;
 }
@@ -865,13 +929,14 @@ function renderDrawer() {
   const a = S.drawer && acct(S.drawer);
   document.body.classList.toggle('drawer-open', !!a);
   if (!a) { d.innerHTML = ''; return; }
-  if (d.contains(document.activeElement) && /INPUT|TEXTAREA|SELECT/.test(document.activeElement.tagName) && d.dataset.id === a.id) { d.dataset.dirty = '1'; return; }
+  if (d.dataset.id === a.id && (S.pressing || editing(d))) { d.dataset.dirty = '1'; return; }
+  const scroll = d.dataset.id === a.id ? d.scrollTop : 0;
   d.dataset.dirty = '';
   d.dataset.id = a.id;
   const st = statusOf(a);
   const s = sessionOf(a.id);
   const p = presenceOf(a.id);
-  d.innerHTML = `
+  redraw(d, `
     <div class="drawer-head">
       <button class="icon-btn" data-act="close-drawer" aria-label="Close">${icon('x')}</button>
     </div>
@@ -885,7 +950,8 @@ function renderDrawer() {
       <div><span>Robux</span><b>${fmtNum(a.robux)}</b></div>
       <div><span>Premium</span><b>${a.premium == null ? '—' : a.premium ? 'Yes' : 'No'}</b></div>
       <div><span>Last played</span><b>${ago(a.lastLaunched)}</b></div>
-      <div><span>Session age</span><b>${cookieAge(a) == null ? '—' : cookieAge(a) + 'd'}</b></div>
+      <div><span>Play time</span><b>${a.playSecs ? fmtDur(a.playSecs * 1000) : '—'}</b></div>
+      <div><span>Signed in for</span><b>${cookieAge(a) == null ? '—' : cookieAge(a) + 'd'}</b></div>
       ${s?.status === 'running' ? `<div><span>Client</span><b>PID ${s.pid ?? '?'} · <span data-since="${s.startedAt}">${fmtDur(Date.now() - s.startedAt)}</span></b></div>` : ''}
       ${p?.userPresenceType === 2 && p.lastLocation ? `<div><span>Playing</span><b>${esc(p.lastLocation)}</b></div>` : ''}
     </div>
@@ -910,6 +976,10 @@ function renderDrawer() {
         <button class="btn ghost sm" data-act="profile" title="Open profile page">${icon('external')} Profile</button>
         <button class="btn ghost sm" data-act="refresh-one">${icon('refresh')} Refresh</button>
       </div>
+      ${p?.userPresenceType === 2 && p.gameId && p.placeId ? `<div class="btn-row">
+        <button class="btn ghost sm" data-act="target-here" title="Set this account's server as the destination">${icon('link')} Use this server</button>
+        <button class="btn ghost sm" data-act="bring-here" title="Launch the selected accounts into this account's server">${icon('users')} Bring selected here</button>
+      </div>` : ''}
       ${a.sessionOk === false || a.passkeyId ? '' : `<button class="btn ghost sm" data-act="save-passkey" title="Add a passkey for this account to the Windows passkey manager (Windows Hello)">${icon('shield')} Save Windows passkey</button>`}
     </div>
     <div class="fields">
@@ -925,7 +995,7 @@ function renderDrawer() {
     <div class="totp-block" id="totp-block">
       ${a.hasTotp
         ? `<div class="totp-head"><span class="muted small">Authenticator code</span><button class="link" data-act="clear-totp">Remove</button></div>
-           <div class="totp-code" data-totp="${a.id}"><code>••• •••</code><div class="totp-ring"><span></span></div></div>
+           <div class="totp-code" data-totp="${a.id}"><code data-act="copy-code" title="Copy code">••• •••</code><div class="totp-ring"><span></span></div></div>
            <p class="muted small">Your code to type when Roblox asks. Lowdy never submits it for you.</p>`
         : `<button class="btn ghost sm block" data-act="add-totp">${icon('key')} Add 2FA key (for codes)</button>`}
     </div>
@@ -936,7 +1006,8 @@ function renderDrawer() {
     <div class="danger-zone">
       <button class="btn ghost sm" data-act="rotate" title="Signs this account out on every other device and browser, and keeps Lowdy signed in">${icon('shield')} Sign out other sessions</button>
       <button class="btn ghost sm danger-text" data-act="remove-one">${icon('trash')} Remove</button>
-    </div>`;
+    </div>`);
+  d.scrollTop = scroll;
 }
 
 // ------------------------------------------------------------------ bulk bar
@@ -962,29 +1033,78 @@ function renderBulk() {
 
 // ================================================================== actions
 
-async function resolveTarget(quiet = false) {
-  const input = $('#target-input').value.trim();
-  const job = $('#job-input').value.trim();
-  if (!input) { S.target = null; renderTargetChip(); return; }
-  S.resolving = true;
-  renderTargetChip();
-  try {
-    S.target = await api('resolve_target', { input, jobId: job || null });
-  } catch (e) {
+const targetKey = () => $('#target-input').value.trim() + '\n' + $('#job-input').value.trim();
+let resolving = null; // { key, promise } for the text being looked up now
+
+/** Look up what's in the destination bar. Asking twice for the same text waits for the first. */
+function resolveTarget(quiet = false) {
+  const key = targetKey();
+  if (resolving?.key === key) return resolving.promise;
+  const [input, job] = key.split('\n');
+  S.targetKey = key;
+  if (!input) {
+    resolving = null;
+    S.resolving = false;
     S.target = null;
-    if (!quiet) toast(errText(e), 'error');
+    renderTargetChip();
+    return Promise.resolve();
   }
-  S.resolving = false;
+  const mine = { key };
+  resolving = mine;
+  S.resolving = true;
+  S.target = null; // never launch into the previous game by mistake
   renderTargetChip();
-  renderContent();
-  renderDrawer();
-  renderBulk();
+  mine.promise = (async () => {
+    let target = null;
+    try {
+      target = await api('resolve_target', { input, jobId: job || null });
+    } catch (e) {
+      if (!quiet && resolving === mine) toast(errText(e), 'error');
+    }
+    if (resolving !== mine) return; // something newer was typed
+    resolving = null;
+    S.resolving = false;
+    S.target = target;
+    renderTargetChip();
+    renderContent();
+    renderDrawer();
+    renderBulk();
+  })();
+  return mine.promise;
+}
+
+/** Launch from the bar, after the text in it has been looked up. */
+async function launchFromBar() {
+  if (!S.selected.size) return toast('Select the accounts to launch first.', 'error');
+  if (resolving || targetKey() !== (S.targetKey ?? '\n')) {
+    await resolveTarget();
+    if (!S.target) return;
+  }
+  launch([...S.selected]);
+}
+
+/** Use a destination that's already known, without looking anything up. */
+function setTarget(target, label, game) {
+  $('#target-input').value = '';
+  $('#job-input').value = '';
+  S.targetKey = targetKey();
+  resolving = null;
+  S.resolving = false;
+  S.target = { target, label, game };
+  renderAll();
 }
 
 function setTargetInput(text, job = '') {
   $('#target-input').value = text;
   $('#job-input').value = job;
   return resolveTarget();
+}
+
+/** The server an account is playing in right now. */
+function serverOf(id) {
+  const p = presenceOf(id);
+  const name = nameOf(acct(id));
+  return { target: { kind: 'place', placeId: p.placeId, jobId: p.gameId }, label: `${p.lastLocation || 'Place ' + p.placeId} · with ${name}`, game: S.snap.games.find((g) => g.placeId === p.placeId) };
 }
 
 async function joinUser() {
@@ -1117,7 +1237,7 @@ async function passwordDialog(remove = false) {
 async function backupDialog(restore) {
   const v = await modal({
     title: restore ? 'Restore backup' : 'Export encrypted backup',
-    body: `<p class="muted small">${restore ? 'Accounts in the backup are merged with the ones you have. Existing accounts get the backup\'s login.' : 'Choose a password for the backup file. You need it to restore.'}</p>
+    body: `<p class="muted small">${restore ? 'Accounts in the backup are merged with the ones you have. An account that still works here keeps its current login.' : 'Choose a password for the backup file. You need it to restore.'}</p>
       <label>Backup password<input type="password" name="pw" minlength="6" required autofocus></label>`,
     confirm: restore ? 'Choose file…' : 'Save as…',
   });
@@ -1131,11 +1251,14 @@ async function backupDialog(restore) {
 
 async function loadServers(placeOrInput, more = false) {
   const sv = S.servers;
+  if (more && sv.loading) return;
+  const job = (sv.job = (sv.job || 0) + 1);
   if (!more) {
     let placeId = Number(placeOrInput);
     if (!placeId) {
       try {
         const r = await api('resolve_target', { input: String(placeOrInput), jobId: null });
+        if (sv.job !== job) return;
         placeId = r.target.placeId;
         if (!placeId) return toast('That link isn\'t a game.', 'error');
       } catch (e) { return toast(errText(e), 'error'); }
@@ -1145,18 +1268,25 @@ async function loadServers(placeOrInput, more = false) {
     sv.cursor = null;
     sv.error = null;
     sv.game = S.snap.games.find((g) => g.placeId === placeId) || { placeId, name: `Place ${placeId}` };
-    api('add_game', { placeId, favorite: false }).then((g) => { sv.game = g; if (S.view === 'servers') renderContent(); }).catch(() => {});
+    api('add_game', { placeId, favorite: false }).then((g) => { if (sv.placeId !== placeId) return; sv.game = g; if (S.view === 'servers') renderContent(); }).catch(() => {});
   }
   sv.loading = true;
   if (S.view !== 'servers') S.view = 'servers';
-  renderAll();
+  renderAll(true);
   try {
     const page = await api('list_servers', { placeId: sv.placeId, cursor: more ? sv.cursor : null, descending: sv.desc });
-    sv.list = more ? [...sv.list, ...page.data] : page.data;
+    if (sv.job !== job) return;
+    // Pages can overlap while players move between servers.
+    const seen = new Set(more ? sv.list.map((s) => s.id) : []);
+    sv.list = more ? [...sv.list, ...page.data.filter((s) => !seen.has(s.id))] : page.data;
+    sv.error = null;
     sv.cursor = page.nextPageCursor;
-  } catch (e) { sv.error = errText(e); }
+  } catch (e) {
+    if (sv.job !== job) return;
+    sv.error = errText(e);
+  }
   sv.loading = false;
-  renderContent();
+  if (S.view === 'servers') renderContent(true);
 }
 
 const serverTarget = (job) => ({ kind: 'place', placeId: S.servers.placeId, jobId: job });
@@ -1174,7 +1304,9 @@ function palette() {
     { label: 'Launch selected accounts', icon: 'play', run: () => launch([...S.selected]) },
     { label: 'Select all visible accounts', icon: 'check', run: () => { visibleAccounts().forEach((a) => S.selected.add(a.id)); renderAll(); } },
     { label: 'Arrange Roblox windows', icon: 'tile', run: () => run(() => api('tile_windows'), (n) => `Arranged ${n} windows`) },
-    { label: 'Close all Roblox clients', icon: 'power', run: () => run(() => api('close_all_roblox'), (n) => `Closed ${n} clients`) },
+    { label: 'Minimize Roblox windows', icon: 'chevron', run: () => actions['minimize-all']() },
+    ...S.snap.presets.map((p) => ({ label: `Launch ${p.name}`, hint: 'Preset', icon: 'play', run: () => run(() => api('run_preset', { id: p.id }), (n) => `Launching ${n} account(s)…`) })),
+    { label: 'Close all Roblox clients', icon: 'power', run: () => actions['close-all']() },
     { label: 'Refresh all accounts', icon: 'refresh', run: () => run(() => api('refresh_accounts', { ids: null }), 'Accounts refreshed') },
     { label: 'Lock vault', icon: 'lock', run: lockNow },
     ...S.snap.games.map((g) => ({ label: g.name, hint: 'Set as game', icon: 'gamepad', run: () => setTargetInput(String(g.placeId)) })),
@@ -1209,6 +1341,11 @@ function palette() {
 
 function go(view) {
   S.view = view;
+  // Player counts go stale, so update them when the library is opened.
+  if (view === 'games' && S.snap.games.length && Date.now() - (S.gamesAt || 0) > 5 * 60_000) {
+    S.gamesAt = Date.now();
+    api('refresh_games').catch(() => {});
+  }
   renderAll();
   $('#content').scrollTop = 0;
 }
@@ -1258,9 +1395,29 @@ const actions = {
   'add-login': addLogin,
   'add-cookie': addCookie,
   'forget-login': () => run(() => api('forget_login', { id: S.drawer }), 'Saved password removed'),
-  panic: async () => { if (await confirmBox('Panic — close everything?', 'This closes every Roblox client and locks the vault immediately.', 'Close all & lock')) { await api('panic_button'); lockNow(); } },
+  panic: async () => { if (await confirmBox('Panic: close everything?', 'This closes every Roblox client and locks the vault immediately.', 'Close all & lock')) { await api('panic_button'); lockNow(); } },
   'run-preset': (_, e, el) => run(() => api('run_preset', { id: el.closest('[data-preset]').dataset.preset }), (n) => `Launching ${n} account(s)…`),
-  'del-preset': (_, e, el) => api('delete_preset', { id: el.closest('[data-preset]').dataset.preset }),
+  'edit-preset': async (_, e, el) => {
+    const p = S.snap.presets.find((x) => x.id === el.closest('[data-preset]').dataset.preset);
+    const n = S.selected.size;
+    const v = await modal({
+      title: 'Edit preset',
+      body: `<p class="muted small">${p.accountIds.length} account${p.accountIds.length === 1 ? '' : 's'}: ${esc(p.accountIds.map((id) => acct(id)).filter(Boolean).map(nameOf).join(', '))}<br>Destination: ${esc(p.targetLabel || 'none')}</p>
+        <label>Name<input name="name" value="${esc(p.name)}" autofocus required></label>
+        <label class="check-row"><input type="checkbox" name="tile" ${p.tile ? 'checked' : ''}> Arrange windows after launching</label>
+        ${S.target ? `<label class="check-row"><input type="checkbox" name="retarget" ${p.target ? '' : 'checked'}> Change destination to ${esc(S.target.label)}</label>` : ''}
+        ${n ? `<label class="check-row"><input type="checkbox" name="reselect"> Change accounts to the ${n} selected now</label>` : ''}
+        <label class="check-row"><input type="checkbox" name="delete"> Delete this preset</label>`,
+    });
+    if (!v) return;
+    if (v.delete) return run(() => api('delete_preset', { id: p.id }), 'Preset deleted');
+    await run(() => api('save_preset', {
+      id: p.id, name: v.name, tile: !!v.tile,
+      accountIds: v.reselect ? [...S.selected] : p.accountIds,
+      target: v.retarget ? S.target.target : p.target,
+      targetLabel: v.retarget ? S.target.label : p.targetLabel,
+    }), 'Preset saved');
+  },
   'sess-table': () => { S.sessionView = 'table'; renderContent(); },
   'sess-tiles': () => { S.sessionView = 'tiles'; renderContent(); },
   'clear-attention': () => run(() => api('mark_attention', { id: S.drawer, needs: false }), 'Flag cleared'),
@@ -1273,7 +1430,7 @@ const actions = {
     const v = await modal({
       title: 'Add authenticator key',
       body: `<p class="muted small">Paste the 2FA setup key (base32) for an account you own. Lowdy shows the current 6-digit code for you to type — it never submits it. Only add keys for your own accounts.</p>
-        <label>Setup key<input name="s" class="mono" placeholder="e.g. JBSWY3DPEHPK3PXP" autofocus required></label>`,
+        <label>Setup key<input name="s" class="mono" placeholder="Setup key or otpauth:// link" autofocus required></label>`,
       confirm: 'Save key',
     });
     if (v) await run(() => api('set_totp', { id: S.drawer, secret: v.s }), '2FA key saved');
@@ -1288,6 +1445,14 @@ const actions = {
   'copy-uid': () => { navigator.clipboard.writeText(String(acct(S.drawer).userId)); toast('User ID copied', 'success'); },
   browser: () => run(() => api('open_account_browser', { id: S.drawer })),
   profile: () => run(() => api('open_external', { url: `https://www.roblox.com/users/${acct(S.drawer).userId}/profile` })),
+  'target-here': () => { const h = serverOf(S.drawer); setTarget(h.target, h.label, h.game); toast('Destination set to this server', 'success'); },
+  'bring-here': () => {
+    const ids = [...S.selected].filter((id) => id !== S.drawer);
+    if (!ids.length) return toast('Select the accounts to bring first.', 'error');
+    const h = serverOf(S.drawer);
+    return launch(ids, h.target, h.label);
+  },
+  'copy-code': (_, e, el) => { navigator.clipboard.writeText(el.textContent.replace(/\s/g, '')); toast('Code copied', 'success'); },
   'refresh-one': () => run(() => api('refresh_accounts', { ids: [S.drawer] }), 'Account refreshed'),
   'rm-tag': (_, e, el) => patch([S.drawer], { removeTags: [el.dataset.tag] }),
   'acct-color': (_, e, el) => patch([S.drawer], { color: el.dataset.color }),
@@ -1348,11 +1513,13 @@ const actions = {
       confirm: 'Save preset',
     });
     if (!v) return;
-    await run(() => api('save_preset', { name: v.name, accountIds: ids, target: S.target?.target || null, targetLabel: S.target?.label || '', tile: !!v.tile }), `Saved "${v.name}"`);
+    await run(() => api('save_preset', { id: null, name: v.name, accountIds: ids, target: S.target?.target || null, targetLabel: S.target?.label || '', tile: !!v.tile }), `Saved "${v.name}"`);
   },
   'clear-selection': () => { S.selected.clear(); renderAll(); },
   // sessions
   tile: () => run(() => api('tile_windows'), (n) => `Arranged ${n} window(s)`),
+  'minimize-all': () => run(() => api('minimize_windows'), (n) => `Minimized ${n} window${n === 1 ? '' : 's'}`),
+  focus: (id) => run(() => api('focus_session', { accountId: id })),
   'cancel-queue': () => api('cancel_launches'),
   'clear-sessions': () => api('clear_sessions'),
   'close-all': async () => { if (await confirmBox('Close all Roblox clients?', 'Every running Roblox window will be closed, including ones Lowdy did not start. Auto-rejoin will not restart them.', 'Close all')) run(() => api('close_all_roblox'), (n) => `Closed ${n} client(s)`); },
@@ -1379,11 +1546,11 @@ const actions = {
     const open = S.servers.list.filter((s) => s.playing < s.maxPlayers).sort((a, b) => a.playing - b.playing);
     if (open.length < ids.length) return toast(`Only ${open.length} servers loaded with room. Load more servers first.`, 'error');
     for (let i = 0; i < ids.length; i++) await api('launch', { ids: [ids[i]], target: serverTarget(open[i].id), targetLabel: serverLabel(open[i].id) });
-    toast(`Spreading ${ids.length} accounts across ${ids.length} servers…`, 'success');
+    toast(`Spreading ${ids.length} account${ids.length === 1 ? '' : 's'} across different servers…`, 'success');
   },
   // games
   'game-fav': (_, e, el) => { const p = Number(el.closest('[data-place]').dataset.place); api('set_game_favorite', { placeId: p, favorite: !S.snap.games.find((g) => g.placeId === p)?.favorite }); },
-  'game-remove': (_, e, el) => api('remove_game', { placeId: Number(el.closest('[data-place]').dataset.place) }),
+  'game-remove': (_, e, el) => run(() => api('remove_game', { placeId: Number(el.closest('[data-place]').dataset.place) })),
   'game-add': (_, e, el) => run(() => api('add_game', { placeId: Number(el.closest('[data-place]').dataset.place), favorite: true }), 'Added to favorites'),
   'game-target': (_, e, el) => { setTargetInput(el.closest('[data-place]').dataset.place); toast('Game set. Select accounts and press Launch.', 'success'); },
   'clear-search': () => { S.gameSearch = { q: '', results: [], loading: false }; renderContent(); },
@@ -1392,8 +1559,7 @@ const actions = {
   'tab-log': () => { S.activityTab = 'log'; renderContent(); },
   'history-target': (_, e, el) => {
     const h = S.snap.history[Number(el.dataset.idx)];
-    S.target = { target: h.target, label: h.targetLabel, game: S.snap.games.find((g) => g.placeId === h.target.placeId) };
-    renderTargetChip();
+    setTarget(h.target, h.targetLabel, S.snap.games.find((g) => g.placeId === h.target.placeId));
     toast(`Game set to ${h.targetLabel}`, 'success');
   },
   // settings
@@ -1415,8 +1581,11 @@ const actions = {
 };
 
 function bindEvents() {
+  // Pictures that don't load give way to the initials behind them.
+  document.addEventListener('error', (e) => { if (e.target.matches?.('.avatar img, .game-icon img, .target-chip img, .game-chip img')) e.target.remove(); }, true);
+
   document.addEventListener('click', (e) => {
-    const el = e.target.closest('[data-act],[data-view],[data-folder],[data-tag],[data-filter],[data-accent],[data-theme]');
+    const el = e.target.closest('[data-act],button[data-view],[data-folder],[data-tag],[data-filter],[data-accent],.theme-dot');
     if (!el || el.disabled) return;
     if (el.matches('input[type=checkbox]')) return; // handled on change
     const id = el.closest('[data-id]')?.dataset.id;
@@ -1427,7 +1596,7 @@ function bindEvents() {
     if (el.dataset.view) return go(el.dataset.view);
     if (el.dataset.folder) { S.view = 'accounts'; S.folder = el.dataset.folder; return renderAll(); }
     if (el.dataset.tag && !el.dataset.act) { S.view = 'accounts'; S.tag = S.tag === el.dataset.tag ? null : el.dataset.tag; return renderAll(); }
-    if (el.dataset.filter) { S.filter = el.dataset.filter; return renderContent(); }
+    if (el.dataset.filter) { S.filter = el.dataset.filter; return renderAll(true); }
     if (el.dataset.accent) return saveSettings({ accent: el.dataset.accent }).then(renderContent);
     const fn = actions[el.dataset.act];
     if (fn) { e.preventDefault(); e.stopPropagation(); Promise.resolve(fn(id, e, el)).catch(() => {}); }
@@ -1458,7 +1627,7 @@ function bindEvents() {
       saveSettings({ [el.dataset.setting]: v }).then(() => { renderSidebar(); if (el.dataset.setting === 'multiRoblox' && v) toast('Multi-Roblox is on. If Roblox was already open, close it first.', 'info', 6000); });
     } else if (el.dataset.settingText) {
       saveSettings({ [el.dataset.settingText]: el.value });
-    } else if (el.dataset.settingLocal === 'sort') { S.sort = el.value; renderContent(); }
+    } else if (el.dataset.settingLocal === 'sort') { S.sort = el.value; renderContent(true); }
     else if (el.dataset.field === 'folder') patch([S.drawer], { folder: el.value });
   });
 
@@ -1466,11 +1635,19 @@ function bindEvents() {
     const el = e.target;
     if (el.dataset?.field === 'alias' && el.value !== acct(S.drawer)?.alias) patch([S.drawer], { alias: el.value });
     if (el.dataset?.field === 'notes' && el.value !== acct(S.drawer)?.notes) patch([S.drawer], { notes: el.value });
-    setTimeout(() => {
-      if ($('#drawer').dataset.dirty && !$('#drawer').contains(document.activeElement)) renderDrawer();
-      if ($('#content').dataset.dirty && !$('#content').contains(document.activeElement)) renderContent();
-    }, 0);
+    setTimeout(flush, 0);
   });
+
+  // Redrawing between press and release would swallow the click, so wait for
+  // the button to come up.
+  const flush = () => {
+    if (S.pressing) return;
+    if ($('#drawer').dataset.dirty) renderDrawer();
+    if ($('#content').dataset.dirty) renderContent();
+  };
+  document.addEventListener('pointerdown', () => (S.pressing = true), true);
+  ['pointerup', 'pointercancel', 'dragend'].forEach((ev) => document.addEventListener(ev, () => { S.pressing = false; setTimeout(flush, 30); }, true));
+  window.addEventListener('blur', () => { S.pressing = false; });
 
   document.addEventListener('keydown', (e) => {
     const el = e.target;
@@ -1484,6 +1661,9 @@ function bindEvents() {
     if (!S.snap) return;
     const typing = /INPUT|TEXTAREA|SELECT/.test(el.tagName);
     if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'p') { e.preventDefault(); actions.panic(); }
+    else if ($('#modal-root.open') || $('#palette.open')) return; // the shortcuts below act on the page behind
+    else if ((e.ctrlKey || e.metaKey) && /^[1-6]$/.test(e.key)) { e.preventDefault(); go(Object.keys(TITLES)[e.key - 1]); }
+    else if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') { e.preventDefault(); launchFromBar(); }
     else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); palette(); }
     else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'f') { e.preventDefault(); go('accounts'); $('#search').focus(); }
     else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'a' && !typing && S.view === 'accounts') { e.preventDefault(); actions['select-all'](); }
@@ -1503,11 +1683,11 @@ function bindEvents() {
       const q = String(v.get('q')).trim();
       if (/^\d+$/.test(q)) return run(() => api('add_game', { placeId: Number(q), favorite: true }), (g) => `Added ${g.name}`);
       S.gameSearch = { q, results: [], loading: true };
-      renderContent();
+      renderContent(true);
       api('search_games', { query: q })
         .then((r) => (S.gameSearch.results = r))
         .catch((x) => toast(errText(x), 'error'))
-        .finally(() => { S.gameSearch.loading = false; renderContent(); });
+        .finally(() => { S.gameSearch.loading = false; if (S.view === 'games') renderContent(true); });
     }
   });
 
@@ -1520,7 +1700,8 @@ function bindEvents() {
   $('#target-form').addEventListener('submit', (e) => { e.preventDefault(); resolveTarget(); });
   $('#target-input').addEventListener('change', () => resolveTarget());
   $('#job-input').addEventListener('change', () => $('#target-input').value && resolveTarget());
-  $('#launch-btn').addEventListener('click', (e) => { e.preventDefault(); launch([...S.selected]); });
+  $('#target-input').addEventListener('input', renderTargetChip);
+  $('#launch-btn').addEventListener('click', (e) => { e.preventDefault(); launchFromBar(); });
   $('#follow-btn').addEventListener('click', (e) => { e.preventDefault(); joinUser(); });
   $('#add-btn').addEventListener('click', (e) => { e.stopPropagation(); $('#add-menu').classList.toggle('open'); });
   $('#add-menu').addEventListener('click', () => $('#add-menu').classList.remove('open'));

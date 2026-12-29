@@ -41,6 +41,12 @@ fn apply_runtime_settings(st: &AppState, s: &Settings) {
     } else {
         st.disable_multi();
     }
+    // Turning it on waits for the next launch if Roblox is using the file now.
+    let _ = st.set_teleport_fix(s.multi_roblox && s.teleport_fix);
+    // A development build shouldn't add itself to Windows startup.
+    if !cfg!(debug_assertions) {
+        let _ = platform::set_autostart(s.start_with_windows);
+    }
 }
 
 // ================================================================== vault
@@ -71,6 +77,7 @@ pub async fn vault_unlock(app: AppHandle, password: Option<String>) -> Res<Vault
         let s = v.data()?.settings.clone();
         drop(v);
         apply_runtime_settings(st, &s);
+        st.apply_pending_cookies();
         Ok(st.vault.lock().unwrap().status())
     })
     .await?;
@@ -87,16 +94,20 @@ pub fn reset_vault(app: AppHandle, st: St) -> Res<VaultStatus> {
     v.reset()?;
     let status = v.status();
     drop(v);
-    st.presence.lock().unwrap().clear();
+    st.lock();
     st.sessions.lock().unwrap().clear();
+    // Signed-in browser profiles belong to the accounts that were just deleted.
+    if let Ok(dir) = app.path().app_data_dir() {
+        close_browsers(&app, |_| true);
+        remove_dir_soon(dir.join("browser"));
+    }
     st.log(&app, "info", "Vault reset. Starting fresh.");
     Ok(status)
 }
 
 #[tauri::command]
 pub fn vault_lock(app: AppHandle, st: St) -> VaultStatus {
-    st.vault.lock().unwrap().lock();
-    st.presence.lock().unwrap().clear();
+    st.lock();
     st.log(&app, "info", "Vault locked.");
     st.vault.lock().unwrap().status()
 }
@@ -167,6 +178,30 @@ struct Extras {
     folder_name: Option<String>,
 }
 
+fn browser_label(id: &str) -> String {
+    format!("browser-{}", id.replace('-', ""))
+}
+
+fn close_browsers(app: &AppHandle, which: impl Fn(&str) -> bool) {
+    for (label, w) in app.webview_windows() {
+        if label.starts_with("browser-") && which(&label) {
+            let _ = w.close();
+        }
+    }
+}
+
+/// Delete a browser profile once its window has let go of the files.
+fn remove_dir_soon(dir: std::path::PathBuf) {
+    tauri::async_runtime::spawn(async move {
+        for _ in 0..5 {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            if std::fs::remove_dir_all(&dir).is_ok() || !dir.exists() {
+                return;
+            }
+        }
+    });
+}
+
 /// Insert or update an account by Roblox user id. Returns (meta, was_new).
 fn upsert(st: &AppState, cookie: &str, user: &AuthUser, extras: Extras) -> Res<(AccountMeta, bool)> {
     st.write(|d| {
@@ -192,6 +227,8 @@ fn upsert(st: &AppState, cookie: &str, user: &AuthUser, extras: Extras) -> Res<(
             a.meta.username = user.name.clone();
             a.meta.display_name = user.display_name.clone();
             a.meta.session_ok = Some(true);
+            a.meta.needs_attention = false;
+            a.meta.login_at = Some(now_ms());
             a.meta.last_checked = Some(now_ms());
             return Ok((a.meta.clone(), false));
         }
@@ -206,6 +243,7 @@ fn upsert(st: &AppState, cookie: &str, user: &AuthUser, extras: Extras) -> Res<(
             folder: folder_id,
             added_at: now_ms(),
             last_checked: Some(now_ms()),
+            login_at: Some(now_ms()),
             session_ok: Some(true),
             order,
             ..Default::default()
@@ -217,16 +255,17 @@ fn upsert(st: &AppState, cookie: &str, user: &AuthUser, extras: Extras) -> Res<(
 
 /// Best-effort: fill in Robux, Premium and avatar for one account.
 async fn enrich(st: &AppState, id: &str) {
-    enrich_app(None, st, id).await
+    let Ok((_, meta)) = st.secret(id) else { return };
+    let avatar = st.rbx.headshots(&[meta.user_id]).await.ok().and_then(|m| m.get(&meta.user_id).cloned());
+    enrich_app(None, st, id, avatar).await
 }
 
 /// Refresh Robux / Premium / avatar. When an `AppHandle` is given, a large
 /// Robux change fires a notification.
-async fn enrich_app(app: Option<&AppHandle>, st: &AppState, id: &str) {
+async fn enrich_app(app: Option<&AppHandle>, st: &AppState, id: &str, avatar: Option<String>) {
     let Ok((cookie, meta)) = st.secret(id) else { return };
     let robux = st.rbx.robux(&cookie, meta.user_id).await.ok();
     let premium = st.rbx.premium(&cookie, meta.user_id).await.ok();
-    let avatar = st.rbx.headshots(&[meta.user_id]).await.ok().and_then(|m| m.get(&meta.user_id).cloned());
     let alert = st.write(|d| {
         let a = d.account_mut(id)?;
         let mut delta = None;
@@ -271,7 +310,7 @@ async fn add_by_cookie(app: &AppHandle, cookie: &str, extras: Extras) -> Res<(Ac
         return fail("That doesn't look like a .ROBLOSECURITY cookie.");
     }
     let user = st.rbx.authenticated(&cookie).await?;
-    let (meta, added) = upsert(&st, &cookie, &user, extras)?;
+    let (meta, added) = upsert(&st, &st.rbx.current(&cookie), &user, extras)?;
     enrich(&st, &meta.id).await;
     let meta = st.read(|d| Ok(d.account(&meta.id)?.meta.clone()))?;
     st.log(app, "info", format!("{} {}.", if added { "Added" } else { "Updated login for" }, meta.username));
@@ -449,7 +488,7 @@ pub async fn add_account_login(app: AppHandle, username: String, password: Strin
     };
 
     let user = st.rbx.authenticated(&cookie).await?;
-    let (meta, added) = upsert(&st, &cookie, &user, Extras::default())?;
+    let (meta, added) = upsert(&st, &st.rbx.current(&cookie), &user, Extras::default())?;
     store_creds(&st, user.id, if remember { Some(creds()) } else { None })?;
     enrich(&st, &meta.id).await;
     let meta = st.read(|d| Ok(d.account(&meta.id)?.meta.clone()))?;
@@ -473,13 +512,11 @@ pub async fn relogin_account(app: AppHandle, id: String) -> Res<()> {
         Err(e) => return Err(e),
     };
     let user = st.rbx.authenticated(&cookie).await?;
-    st.write(|d| {
-        let a = d.account_mut(&id)?;
-        a.cookie = cookie;
-        a.meta.session_ok = Some(true);
-        a.meta.username = user.name.clone();
-        Ok(())
-    })?;
+    let expected = st.read(|d| Ok(d.account(&id)?.meta.clone()))?;
+    if user.id != expected.user_id {
+        return fail(format!("You signed in as {}, not {}. Nothing was changed.", user.name, expected.username));
+    }
+    upsert(&st, &st.rbx.current(&cookie), &user, Extras::default())?;
     enrich(&st, &id).await;
     st.log(&app, "info", format!("Signed {} back in.", user.name));
     changed(&app);
@@ -651,7 +688,7 @@ pub async fn login_passkey(app: AppHandle, id: Option<String>) -> Res<AccountMet
     if let Some(m) = expected.filter(|m| m.user_id != user.id) {
         return fail(format!("That passkey is for {}, not {}. Nothing was changed.", user.name, m.username));
     }
-    let (meta, added) = upsert(&st, &cookie, &user, Extras::default())?;
+    let (meta, added) = upsert(&st, &st.rbx.current(&cookie), &user, Extras::default())?;
     remember_passkey(&st, &meta.id, passkey::b64(&signed.id))?;
     enrich(&st, &meta.id).await;
     let meta = st.read(|d| Ok(d.account(&meta.id)?.meta.clone()))?;
@@ -674,8 +711,11 @@ pub fn forget_login(app: AppHandle, id: String) -> Res<()> {
 pub async fn open_account_browser(app: AppHandle, id: String) -> Res<()> {
     let st = app.state::<AppState>();
     let (cookie, meta) = st.secret(&id)?;
-    let label = format!("browser-{}", id.replace('-', ""));
+    // The account may have been handed a newer session since it was read.
+    let cookie = st.rbx.current(&cookie);
+    let label = browser_label(&id);
     if let Some(w) = app.get_webview_window(&label) {
+        let _ = w.unminimize();
         let _ = w.set_focus();
         return Ok(());
     }
@@ -746,11 +786,50 @@ pub async fn open_account_browser(app: AppHandle, id: String) -> Res<()> {
         let st = app2.state::<AppState>();
         if injected {
             st.log(&app2, "info", format!("Opened browser for {label_report} (session injected)."));
+            keep_browser_session(&app2, &label, meta.user_id, cookie).await;
         } else {
             st.log(&app2, "error", format!("Couldn't inject the session cookie into the browser for {label_report}. The window is on the Roblox login page; please tell Lowdy's developer."));
         }
     });
     Ok(())
+}
+
+/// Roblox can replace the session inside the browser window too. Watch for that
+/// while the window is open, so the account in Lowdy doesn't keep the old one.
+async fn keep_browser_session(app: &AppHandle, label: &str, user_id: u64, mut last: String) {
+    let site: tauri::Url = "https://www.roblox.com".parse().unwrap();
+    loop {
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        let Some(win) = app.get_webview_window(label) else { return };
+        let site = site.clone();
+        let found = tauri::async_runtime::spawn_blocking(move || {
+            win.cookies_for_url(site).ok()?.into_iter().find(|c| c.name() == ".ROBLOSECURITY").map(|c| c.value().to_string())
+        })
+        .await
+        .ok()
+        .flatten();
+        let Some(new) = found.filter(|c| c.len() > 50 && *c != last) else { continue };
+        let st = app.state::<AppState>();
+        match st.rbx.authenticated(&new).await {
+            // Still the same account, so this is its newest session.
+            Ok(u) if u.id == user_id => {
+                let cookie = st.rbx.current(&new);
+                let saved = st.write(|d| {
+                    if let Some(a) = d.accounts.iter_mut().find(|a| a.meta.user_id == user_id) {
+                        a.cookie = cookie;
+                        a.meta.session_ok = Some(true);
+                    }
+                    Ok(())
+                });
+                if saved.is_ok() {
+                    last = new;
+                }
+            }
+            // Someone else signed in there, or that session is no good.
+            Ok(_) | Err(AppError::SessionExpired) => last = new,
+            Err(_) => {}
+        }
+    }
 }
 
 #[derive(Serialize, Default)]
@@ -786,7 +865,8 @@ async fn import_many(app: &AppHandle, items: Vec<(String, Extras)>) -> ImportRep
 pub async fn import_cookies(app: AppHandle, text: String) -> Res<ImportReport> {
     let re = Regex::new(r#"_\|WARNING:-DO-NOT-SHARE-THIS\.[^\s"';,]+"#).unwrap();
     let mut cookies: Vec<String> = re.find_iter(&text).map(|m| m.as_str().to_string()).collect();
-    cookies.dedup();
+    let mut seen = std::collections::HashSet::new();
+    cookies.retain(|c| seen.insert(c.clone()));
     if cookies.is_empty() {
         return fail("No .ROBLOSECURITY cookies found in that text.");
     }
@@ -853,8 +933,8 @@ pub async fn refresh_accounts(app: AppHandle, ids: Option<Vec<String>>) -> Res<(
         .buffer_unordered(4)
         .collect()
         .await;
-    let mut ok_ids = Vec::new();
-    let mut expired = 0;
+    let mut ok_ids: Vec<(String, u64)> = Vec::new();
+    let mut expired: Vec<String> = Vec::new();
     st.write(|d| {
         for (id, r) in &results {
             if let Ok(a) = d.account_mut(id) {
@@ -864,11 +944,13 @@ pub async fn refresh_accounts(app: AppHandle, ids: Option<Vec<String>>) -> Res<(
                         a.meta.session_ok = Some(true);
                         a.meta.username = u.name.clone();
                         a.meta.display_name = u.display_name.clone();
-                        ok_ids.push(id.clone());
+                        ok_ids.push((id.clone(), u.id));
                     }
                     Err(AppError::SessionExpired) => {
+                        if a.meta.session_ok != Some(false) {
+                            expired.push(a.meta.label());
+                        }
                         a.meta.session_ok = Some(false);
-                        expired += 1;
                     }
                     Err(_) => {}
                 }
@@ -876,14 +958,20 @@ pub async fn refresh_accounts(app: AppHandle, ids: Option<Vec<String>>) -> Res<(
         }
         Ok(())
     })?;
+    changed(&app);
+    let users: Vec<u64> = ok_ids.iter().map(|x| x.1).collect();
+    let avatars = st.rbx.headshots(&users).await.unwrap_or_default();
     stream::iter(ok_ids)
-        .for_each_concurrent(4, |id| {
+        .for_each_concurrent(4, |(id, uid)| {
             let app = app.clone();
-            async move { enrich_app(Some(&app), &app.state::<AppState>(), &id).await }
+            let avatar = avatars.get(&uid).cloned();
+            async move { enrich_app(Some(&app), &app.state::<AppState>(), &id, avatar).await }
         })
         .await;
-    if expired > 0 {
-        st.log(&app, "warn", format!("{expired} account session(s) have expired. Log in to them again."));
+    if !expired.is_empty() {
+        let msg = format!("Signed out by Roblox: {}. Log in to them again.", expired.join(", "));
+        st.log(&app, "warn", msg.clone());
+        extras::event(&app, "Session expired", &msg);
     }
     changed(&app);
     Ok(())
@@ -967,8 +1055,23 @@ pub fn reorder_accounts(app: AppHandle, st: St, ids: Vec<String>) -> Res<()> {
 pub fn remove_accounts(app: AppHandle, st: St, ids: Vec<String>) -> Res<()> {
     st.write(|d| {
         d.accounts.retain(|a| !ids.contains(&a.meta.id));
+        for p in d.presets.iter_mut() {
+            p.account_ids.retain(|id| !ids.contains(id));
+        }
+        d.presets.retain(|p| !p.account_ids.is_empty());
         Ok(())
     })?;
+    // Their browser profiles are signed in too, so forget those as well.
+    if let Ok(dir) = app.path().app_data_dir() {
+        for id in &ids {
+            let label = browser_label(id);
+            close_browsers(&app, |l| l == label);
+            let profile = dir.join("browser").join(id);
+            if uuid::Uuid::try_parse(id).is_ok() && profile.exists() {
+                remove_dir_soon(profile);
+            }
+        }
+    }
     {
         let mut s = st.sessions.lock().unwrap();
         for id in &ids {
@@ -987,13 +1090,15 @@ pub async fn rotate_session(app: AppHandle, id: String) -> Res<()> {
     let st = app.state::<AppState>();
     let (cookie, meta) = st.secret(&id)?;
     let fresh = st.rbx.rotate_cookie(&cookie).await?;
-    st.rbx.authenticated(&fresh).await?;
+    // Save first: the old session is already gone, so this one can't be lost.
     st.write(|d| {
         let a = d.account_mut(&id)?;
-        a.cookie = fresh;
+        a.cookie = fresh.clone();
         a.meta.session_ok = Some(true);
+        a.meta.login_at = Some(now_ms());
         Ok(())
     })?;
+    st.rbx.authenticated(&fresh).await?;
     st.log(&app, "info", format!("Signed {} out of all other sessions and saved a fresh login.", meta.label()));
     changed(&app);
     Ok(())
@@ -1065,6 +1170,7 @@ fn game_from(d: &GameDetails, place_id: u64) -> Game {
         favorite: false,
         last_played: None,
         playing: Some(d.playing),
+        play_secs: 0,
     }
 }
 
@@ -1088,9 +1194,13 @@ fn remember_game(st: &AppState, g: &Game) {
 #[tauri::command]
 pub async fn resolve_target(app: AppHandle, input: String, job_id: Option<String>) -> Res<Resolved> {
     let st = app.state::<AppState>();
+    let job_id = job_id.map(|j| j.trim().to_string()).filter(|j| !j.is_empty());
+    if job_id.as_deref().is_some_and(|j| !launcher::is_job_id(j)) {
+        return fail("That server ID isn't valid. It looks like 0f1e2d3c-1111-2222-3333-444455556666.");
+    }
     let mut target = launcher::resolve(&st.rbx, &input, st.any_cookie().as_deref()).await?;
-    if let (Target::Place { job_id: j, .. }, Some(job)) = (&mut target, job_id.filter(|j| !j.trim().is_empty())) {
-        *j = Some(job.trim().to_string());
+    if let (Target::Place { job_id: j, .. }, Some(job)) = (&mut target, job_id) {
+        *j = Some(job);
     }
     let mut game = None;
     if let Some(pid) = target.place_id() {
@@ -1101,7 +1211,7 @@ pub async fn resolve_target(app: AppHandle, input: String, job_id: Option<String
         }
     }
     let label = match (&target, &game) {
-        (Target::Place { job_id: Some(j), .. }, Some(g)) => format!("{} · server {}", g.name, &j[..j.len().min(8)]),
+        (Target::Place { job_id: Some(j), .. }, Some(g)) => format!("{} · server {}", g.name, launcher::short_job(j)),
         (Target::Place { .. }, Some(g)) => g.name.clone(),
         (Target::Private { .. }, Some(g)) => format!("{} · private server", g.name),
         _ => target.describe(),
@@ -1171,6 +1281,31 @@ pub fn remove_game(app: AppHandle, st: St, place_id: u64) -> Res<()> {
     Ok(())
 }
 
+/// Update names, icons and player counts for every game in the library.
+#[tauri::command]
+pub async fn refresh_games(app: AppHandle) -> Res<()> {
+    let st = app.state::<AppState>();
+    let ids: Vec<u64> = st.read(|d| Ok(d.games.iter().filter_map(|g| g.universe_id).collect()))?;
+    let mut fresh: HashMap<u64, GameDetails> = HashMap::new();
+    for chunk in ids.chunks(50) {
+        fresh.extend(st.rbx.games(chunk).await?.into_iter().map(|g| (g.universe_id, g)));
+    }
+    st.write(|d| {
+        for g in d.games.iter_mut() {
+            if let Some(f) = g.universe_id.and_then(|u| fresh.get(&u)) {
+                g.name = f.name.clone();
+                g.playing = Some(f.playing);
+                if f.icon_url.is_some() {
+                    g.icon_url = f.icon_url.clone();
+                }
+            }
+        }
+        Ok(())
+    })?;
+    changed(&app);
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn search_games(st: St<'_>, query: String) -> Res<Vec<GameDetails>> {
     if query.trim().len() < 2 {
@@ -1191,13 +1326,12 @@ pub fn launch(app: AppHandle, ids: Vec<String>, target: Target, target_label: St
     if ids.is_empty() {
         return fail("Select at least one account to launch.");
     }
-    sessions::launch_many(app, ids, target, target_label)
+    sessions::launch_many(app, ids, target, target_label, false)
 }
 
 #[tauri::command]
 pub fn cancel_launches(app: AppHandle, st: St) {
-    st.cancel_queue.store(true, Ordering::SeqCst);
-    st.sessions.lock().unwrap().retain(|_, s| s.status != SessionStatus::Queued);
+    sessions::cancel_queued(&mut st.sessions.lock().unwrap());
     st.log(&app, "info", "Cancelled queued launches.");
     sessions::emit_sessions(&app);
 }
@@ -1208,12 +1342,12 @@ pub fn kill_session(app: AppHandle, st: St, account_id: String) {
         let mut s = st.sessions.lock().unwrap();
         match s.get_mut(&account_id) {
             Some(x) => {
-                x.user_closed = true;
-                x.next_rejoin_at = None;
-                if x.status == SessionStatus::Rejoining || x.status == SessionStatus::Queued {
-                    x.status = SessionStatus::Exited;
+                x.close();
+                let pid = x.pid;
+                if x.status == SessionStatus::Exited {
+                    x.pid = None;
                 }
-                x.pid
+                pid
             }
             None => None,
         }
@@ -1226,18 +1360,7 @@ pub fn kill_session(app: AppHandle, st: St, account_id: String) {
 
 #[tauri::command]
 pub fn close_all_roblox(app: AppHandle, st: St) -> usize {
-    st.cancel_queue.store(true, Ordering::SeqCst);
-    {
-        let mut s = st.sessions.lock().unwrap();
-        for x in s.values_mut() {
-            x.user_closed = true;
-            x.next_rejoin_at = None;
-            if x.status != SessionStatus::Running {
-                x.status = SessionStatus::Exited;
-            }
-        }
-    }
-    let n = sessions::kill_all_roblox();
+    let n = sessions::close_everything(&st);
     st.log(&app, "info", format!("Closed {n} Roblox client(s)."));
     sessions::emit_sessions(&app);
     n
@@ -1254,8 +1377,22 @@ pub fn clear_sessions(app: AppHandle, st: St) {
 
 #[tauri::command]
 pub fn tile_windows(st: St) -> Res<usize> {
-    let pids: Vec<u32> = st.sessions.lock().unwrap().values().filter_map(|s| s.pid).collect();
-    platform::tile_windows(&pids)
+    platform::tile_windows(&sessions::window_pids(&st))
+}
+
+#[tauri::command]
+pub fn minimize_windows(st: St) -> usize {
+    sessions::window_pids(&st).into_iter().filter(|p| platform::minimize_window(*p)).count()
+}
+
+/// Bring one account's client to the front.
+#[tauri::command]
+pub fn focus_session(st: St, account_id: String) -> Res<()> {
+    let pid = st.sessions.lock().unwrap().get(&account_id).and_then(|s| s.pid);
+    if pid.is_some_and(platform::focus_window) {
+        return Ok(());
+    }
+    fail("That client doesn't have a window yet.")
 }
 
 #[tauri::command]
@@ -1278,11 +1415,28 @@ pub fn open_external(url: String) -> Res<()> {
 #[tauri::command]
 pub fn update_settings(st: St, settings: Settings) -> Res<Settings> {
     let s = st.write(|d| {
+        // These two are Lowdy's own notes, so an older copy from the window
+        // mustn't overwrite them.
+        let (original, last) = (d.settings.fps_original, std::mem::take(&mut d.settings.last_target));
         d.settings = settings;
-        Ok(d.settings.clone())
+        d.settings.fps_original = original;
+        d.settings.last_target = last;
+        let s = &mut d.settings;
+        if s.fps_limit > 0 {
+            s.fps_limit = s.fps_limit.clamp(10, 240);
+        }
+        s.launch_delay_secs = s.launch_delay_secs.clamp(2, 120);
+        s.rejoin_after_minutes = s.rejoin_after_minutes.clamp(1, 60);
+        s.presence_interval_secs = s.presence_interval_secs.clamp(20, 600);
+        Ok(s.clone())
     })?;
     apply_runtime_settings(&st, &s);
-    Ok(s)
+    // Open clients would write their old cap back when they close, so with any
+    // running this waits for the next launch.
+    if st.alive.lock().unwrap().is_empty() && (s.fps_limit > 0 || s.fps_original.is_some()) {
+        st.apply_frame_cap()?;
+    }
+    Ok(st.settings())
 }
 
 async fn pick_file(app: &AppHandle, name: &'static str, exts: &'static [&'static str]) -> Res<Option<std::path::PathBuf>> {
@@ -1325,6 +1479,72 @@ pub async fn export_backup(app: AppHandle, password: String) -> Res<Option<Strin
     Ok(Some(out))
 }
 
+/// Add what a backup has to the open vault. An account that still works keeps
+/// its current login; Roblox has usually replaced the one in the backup.
+fn merge_backup(d: &mut VaultData, incoming: &VaultData, r: &mut ImportReport) {
+    if d.accounts.is_empty() {
+        let original = d.settings.fps_original;
+        d.settings = incoming.settings.clone();
+        // Belongs to the PC the backup came from.
+        d.settings.fps_original = original;
+        d.settings.start_with_windows = false;
+    }
+    for f in &incoming.folders {
+        if !d.folders.iter().any(|x| x.id == f.id) {
+            d.folders.push(f.clone());
+        }
+    }
+    for g in &incoming.games {
+        if !d.games.iter().any(|x| x.place_id == g.place_id) {
+            d.games.push(g.clone());
+        }
+    }
+    // Backup id -> id here, for the presets.
+    let mut ids: HashMap<String, String> = HashMap::new();
+    let mut order = d.accounts.iter().map(|a| a.meta.order).max().unwrap_or(0);
+    let mut accounts: Vec<&Account> = incoming.accounts.iter().collect();
+    accounts.sort_by_key(|a| a.meta.order);
+    for a in accounts {
+        match d.accounts.iter_mut().find(|x| x.meta.user_id == a.meta.user_id) {
+            Some(x) => {
+                if x.meta.session_ok == Some(false) && x.cookie != a.cookie {
+                    x.cookie = a.cookie.clone();
+                    x.meta.session_ok = None;
+                    x.meta.last_checked = None;
+                }
+                if x.login.is_none() && a.login.is_some() {
+                    x.login = a.login.clone();
+                    x.meta.has_login = true;
+                }
+                if x.totp_secret.is_none() && a.totp_secret.is_some() {
+                    x.totp_secret = a.totp_secret.clone();
+                    x.meta.has_totp = true;
+                }
+                ids.insert(a.meta.id.clone(), x.meta.id.clone());
+                r.updated += 1;
+            }
+            None => {
+                order += 1;
+                let mut a = a.clone();
+                a.meta.order = order;
+                a.meta.last_checked = None;
+                ids.insert(a.meta.id.clone(), a.meta.id.clone());
+                d.accounts.push(a);
+                r.added += 1;
+            }
+        }
+    }
+    for p in &incoming.presets {
+        if !d.presets.iter().any(|x| x.id == p.id) {
+            let mut p = p.clone();
+            p.account_ids = p.account_ids.iter().filter_map(|id| ids.get(id).cloned()).collect();
+            if !p.account_ids.is_empty() {
+                d.presets.push(p);
+            }
+        }
+    }
+}
+
 #[tauri::command]
 pub async fn import_backup(app: AppHandle, password: String) -> Res<Option<ImportReport>> {
     let Some(path) = pick_file(&app, "Lowdy backup", &["rdbackup"]).await? else {
@@ -1336,41 +1556,24 @@ pub async fn import_backup(app: AppHandle, password: String) -> Res<Option<Impor
         let incoming: VaultData = serde_json::from_slice(&plain)?;
         let mut r = ImportReport::default();
         st.write(|d| {
-            for f in &incoming.folders {
-                if !d.folders.iter().any(|x| x.id == f.id) {
-                    d.folders.push(f.clone());
-                }
-            }
-            for g in &incoming.games {
-                if !d.games.iter().any(|x| x.place_id == g.place_id) {
-                    d.games.push(g.clone());
-                }
-            }
-            for a in &incoming.accounts {
-                match d.accounts.iter_mut().find(|x| x.meta.user_id == a.meta.user_id) {
-                    Some(x) => {
-                        x.cookie = a.cookie.clone();
-                        r.updated += 1;
-                    }
-                    None => {
-                        d.accounts.push(a.clone());
-                        r.added += 1;
-                    }
-                }
-            }
+            merge_backup(d, &incoming, &mut r);
             Ok(())
         })?;
+        apply_runtime_settings(st, &st.settings());
         Ok(r)
     })
     .await?;
     changed(&app);
+    // Find out which of the restored logins still work.
+    let app2 = app.clone();
+    tauri::async_runtime::spawn(async move { refresh_accounts(app2, None).await });
     Ok(Some(report))
 }
 
 // ================================================================== presets
 
 #[tauri::command]
-pub fn save_preset(app: AppHandle, st: St, name: String, account_ids: Vec<String>, target: Option<Target>, target_label: String, tile: bool) -> Res<Preset> {
+pub fn save_preset(app: AppHandle, st: St, id: Option<String>, name: String, account_ids: Vec<String>, target: Option<Target>, target_label: String, tile: bool) -> Res<Preset> {
     let name = name.trim().to_string();
     if name.is_empty() {
         return fail("Give the preset a name.");
@@ -1379,8 +1582,12 @@ pub fn save_preset(app: AppHandle, st: St, name: String, account_ids: Vec<String
         return fail("Select at least one account for the preset.");
     }
     let p = st.write(|d| {
-        let p = Preset { id: uuid::Uuid::new_v4().to_string(), name, account_ids, target, target_label, tile };
-        d.presets.push(p.clone());
+        let existing = d.presets.iter().position(|p| Some(&p.id) == id.as_ref());
+        let p = Preset { id: id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string()), name, account_ids, target, target_label, tile };
+        match existing {
+            Some(i) => d.presets[i] = p.clone(),
+            None => d.presets.push(p.clone()),
+        }
         Ok(p)
     })?;
     changed(&app);
@@ -1404,18 +1611,7 @@ pub fn run_preset(app: AppHandle, id: String) -> Res<usize> {
     let Some(target) = preset.target.clone() else {
         return fail("This preset has no game saved. Edit it and pick a destination.");
     };
-    let n = sessions::launch_many(app.clone(), preset.account_ids.clone(), target, preset.target_label.clone())?;
-    if preset.tile {
-        let app2 = app.clone();
-        let count = preset.account_ids.len();
-        tauri::async_runtime::spawn(async move {
-            let secs = app2.state::<AppState>().settings().launch_delay_secs.max(4) as u64;
-            tokio::time::sleep(std::time::Duration::from_secs(secs * count as u64 + 6)).await;
-            let pids: Vec<u32> = app2.state::<AppState>().sessions.lock().unwrap().values().filter_map(|s| s.pid).collect();
-            let _ = platform::tile_windows(&pids);
-        });
-    }
-    Ok(n)
+    sessions::launch_many(app.clone(), preset.account_ids, target, preset.target_label, preset.tile)
 }
 
 // ================================================================== 2FA (TOTP)
@@ -1425,7 +1621,7 @@ pub fn set_totp(app: AppHandle, st: St, id: String, secret: String) -> Res<()> {
     extras::validate_totp(&secret)?;
     st.write(|d| {
         let a = d.account_mut(&id)?;
-        a.totp_secret = Some(secret.trim().to_string());
+        a.totp_secret = Some(extras::totp_secret(&secret));
         a.meta.has_totp = true;
         Ok(())
     })?;
@@ -1465,10 +1661,9 @@ pub fn totp_code(st: St, id: String) -> Res<TotpCode> {
 /// Close every Roblox client and lock the vault, in one move.
 #[tauri::command]
 pub fn panic_button(app: AppHandle, st: St) -> usize {
-    st.cancel_queue.store(true, Ordering::SeqCst);
-    let n = sessions::kill_all_roblox();
-    st.vault.lock().unwrap().lock();
-    st.presence.lock().unwrap().clear();
+    // Also stops auto-rejoin from bringing them back after unlocking.
+    let n = sessions::close_everything(&st);
+    st.lock();
     let _ = app.emit("vault-locked", ());
     n
 }
@@ -1496,24 +1691,53 @@ pub fn open_payouts(group_id: Option<u64>) -> Res<()> {
 
 #[tauri::command]
 pub async fn test_notification(app: AppHandle) -> Res<()> {
-    extras::event(&app, "Lowdy", "Notifications are working.");
-    Ok(())
+    let s = app.state::<AppState>().settings();
+    if !s.notifications && !s.discord_enabled {
+        return fail("Turn on desktop notifications or the Discord webhook first.");
+    }
+    extras::notify(&app, "Lowdy", "Notifications are working.");
+    extras::discord(&s, "**Lowdy**: Notifications are working.").await
 }
 
 /// Wipe the saved browser profile for an account (cookies, passkeys-on-device
 /// state, "trust this device"). The next "Open in browser" starts fresh.
 #[tauri::command]
 pub fn clear_browser_session(app: AppHandle, id: String) -> Res<()> {
-    let label = format!("browser-{}", id.replace('-', ""));
-    if let Some(w) = app.get_webview_window(&label) {
-        let _ = w.close();
-    }
-    let dir = app.path().app_data_dir()?.join("browser").join(&id);
-    let app2 = app.clone();
-    tauri::async_runtime::spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-        let _ = std::fs::remove_dir_all(&dir);
-        let _ = app2.emit("data-changed", ());
-    });
+    app.state::<AppState>().read(|d| d.account(&id).map(|_| ()))?;
+    let label = browser_label(&id);
+    close_browsers(&app, |l| l == label);
+    remove_dir_soon(app.path().app_data_dir()?.join("browser").join(&id));
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn account(id: &str, user_id: u64, cookie: &str) -> Account {
+        Account { meta: AccountMeta { id: id.into(), user_id, ..Default::default() }, cookie: cookie.into(), ..Default::default() }
+    }
+
+    #[test]
+    fn restoring_a_backup_keeps_logins_that_work() {
+        let mut d = VaultData { accounts: vec![account("here1", 1, "new1"), account("here2", 2, "dead2")], ..Default::default() };
+        d.accounts[0].meta.session_ok = Some(true);
+        d.accounts[1].meta.session_ok = Some(false);
+        let incoming = VaultData {
+            accounts: vec![account("old1", 1, "old1"), account("old2", 2, "old2"), account("old3", 3, "old3")],
+            presets: vec![Preset { id: "p".into(), account_ids: vec!["old1".into(), "old3".into(), "gone".into()], ..Default::default() }],
+            ..Default::default()
+        };
+        let mut r = ImportReport::default();
+        merge_backup(&mut d, &incoming, &mut r);
+        let cookies: Vec<&str> = d.accounts.iter().map(|a| a.cookie.as_str()).collect();
+        assert_eq!(cookies, ["new1", "old2", "old3"]);
+        assert_eq!((r.added, r.updated), (1, 2));
+        assert_eq!(d.presets[0].account_ids, ["here1", "old3"]);
+    }
+
+    #[test]
+    fn cleans_pasted_cookies() {
+        assert_eq!(clean_cookie(" \".ROBLOSECURITY=abc; path=/\" "), "abc");
+    }
 }

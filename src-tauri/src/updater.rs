@@ -15,7 +15,10 @@ use tauri::{AppHandle, Emitter, Manager};
 use tauri_plugin_updater::{Update, UpdaterExt};
 
 const FIRST_CHECK: Duration = Duration::from_secs(8);
-const CHECK_EVERY: Duration = Duration::from_secs(6 * 60 * 60);
+/// How often to look for a good moment to install an update that's waiting.
+const RETRY_EVERY: Duration = Duration::from_secs(10 * 60);
+/// Check GitHub again after this many of those (6 hours).
+const CHECK_EVERY: u32 = 36;
 
 #[derive(Default)]
 pub struct UpdateState {
@@ -43,6 +46,10 @@ fn err(e: impl std::fmt::Display) -> AppError {
 }
 
 fn busy(app: &AppHandle) -> bool {
+    // A sign-in or browser window is open; closing it would lose the person's place.
+    if app.webview_windows().len() > 1 {
+        return true;
+    }
     let st = app.state::<AppState>();
     let sessions = st.sessions.lock().unwrap();
     sessions.values().any(|s| {
@@ -105,14 +112,21 @@ pub async fn install(app: &AppHandle) -> Res<()> {
 pub fn start(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(FIRST_CHECK).await;
+        let mut round = 0u32;
         loop {
-            if let Ok(Some(_)) = check(&app).await {
-                let auto = app.state::<AppState>().auto_update.load(Ordering::SeqCst);
-                if auto && !busy(&app) {
-                    let _ = install(&app).await;
-                }
+            let first = round % CHECK_EVERY == 0;
+            if first {
+                let _ = check(&app).await;
             }
-            tokio::time::sleep(CHECK_EVERY).await;
+            let waiting = app.state::<UpdateState>().pending.lock().unwrap().is_some();
+            // Right after a check it's fine to go ahead. Later, don't restart
+            // Lowdy while someone is using it.
+            let in_use = !first && app.get_webview_window("main").is_some_and(|w| w.is_focused().unwrap_or(false));
+            if waiting && app.state::<AppState>().auto_update_on() && !busy(&app) && !in_use {
+                let _ = install(&app).await;
+            }
+            round = round.wrapping_add(1);
+            tokio::time::sleep(RETRY_EVERY).await;
         }
     });
 }
