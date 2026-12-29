@@ -1,6 +1,6 @@
 [package]
 name = "rodeck"
-version = "1.2.0"
+version = "1.2.1"
 description = "Lowdy - a fast, secure multi-account manager for Roblox"
 edition = "2021"
 license = "MIT"
