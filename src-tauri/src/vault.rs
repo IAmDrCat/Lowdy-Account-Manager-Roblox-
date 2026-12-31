@@ -54,6 +54,9 @@ pub struct AccountMeta {
     /// The Windows passkey saved for this account, if Lowdy made one. This is
     /// only its public id; the key itself stays in Windows.
     pub passkey_id: Option<String>,
+    /// Browser profile this account signed in to Roblox with, if it was in one
+    /// of Lowdy's windows.
+    pub browser_dir: Option<String>,
     /// When this account last signed in through Lowdy.
     pub login_at: Option<u64>,
     /// Total time its clients have been open.
