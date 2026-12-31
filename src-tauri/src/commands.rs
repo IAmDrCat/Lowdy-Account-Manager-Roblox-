@@ -82,6 +82,7 @@ pub async fn vault_unlock(app: AppHandle, password: Option<String>) -> Res<Vault
         Ok(st.vault.lock().unwrap().status())
     })
     .await?;
+    sweep_login_profiles(&app);
     let app2 = app.clone();
     tauri::async_runtime::spawn(async move { sessions::presence_sweep(app2).await });
     Ok(status)
@@ -201,6 +202,53 @@ fn remove_dir_soon(dir: std::path::PathBuf) {
             }
         }
     });
+}
+
+/// Folder of an account's browser profile, inside `browser`. Once the person has
+/// signed in to Roblox in a Lowdy window, that window's own profile is used.
+fn profile_name(meta: &AccountMeta) -> String {
+    meta.browser_dir.clone().filter(|d| is_login_profile(d)).unwrap_or_else(|| meta.id.clone())
+}
+
+/// Backups can carry this name in from elsewhere, so only accept our own shape.
+fn is_login_profile(name: &str) -> bool {
+    name.strip_prefix("login-").is_some_and(|n| n.len() == 32 && n.bytes().all(|b| b.is_ascii_alphanumeric()))
+}
+
+/// Keep the profile of a finished sign-in as the account's browser. Roblox signs
+/// some requests with a key that stays in the browser that logged in, so a
+/// session copied into another profile doesn't work everywhere.
+fn keep_profile(app: &AppHandle, user_id: u64, name: String) -> Res<()> {
+    let old = app.state::<AppState>().write(|d| {
+        let a = d.accounts.iter_mut().find(|a| a.meta.user_id == user_id);
+        Ok(a.map(|a| {
+            let old = profile_name(&a.meta);
+            a.meta.browser_dir = Some(name);
+            (browser_label(&a.meta.id), old)
+        }))
+    })?;
+    if let Some((label, old)) = old {
+        // A window still open on the old profile would show the old sign-in.
+        close_browsers(app, |l| l == label);
+        remove_dir_soon(app.path().app_data_dir()?.join("browser").join(old));
+    }
+    Ok(())
+}
+
+/// Delete sign-in profiles no account uses, such as from a sign-in that was
+/// never finished.
+fn sweep_login_profiles(app: &AppHandle) {
+    if app.webview_windows().keys().any(|l| l.starts_with("login-")) {
+        return;
+    }
+    let Ok(used) = app.state::<AppState>().read(|d| Ok(d.accounts.iter().filter_map(|a| a.meta.browser_dir.clone()).collect::<Vec<_>>())) else { return };
+    let Ok(dir) = app.path().app_data_dir() else { return };
+    for e in std::fs::read_dir(dir.join("browser")).into_iter().flatten().flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        if is_login_profile(&name) && !used.contains(&name) {
+            let _ = std::fs::remove_dir_all(e.path());
+        }
+    }
 }
 
 /// Insert or update an account by Roblox user id. Returns (meta, was_new).
@@ -377,20 +425,29 @@ async fn wait_for_cookie(app: &AppHandle, label: &str) -> Res<String> {
 /// hand (tapping their key or approving on their phone); Lowdy only reads the
 /// resulting session cookie once Roblox has signed them in.
 ///
-/// Each sign-in gets its own throwaway browser profile: isolated from other
-/// accounts, but persistent enough during the ceremony for WebAuthn, platform
-/// passkeys and "trust this device" to work (plain incognito can break those).
-async fn capture_login(app: &AppHandle, prefill: Option<(String, String)>) -> Res<String> {
+/// Each sign-in gets its own browser profile, isolated from other accounts.
+/// Returns the session and the profile's name, for `keep_profile`.
+async fn capture_login(app: &AppHandle, prefill: Option<(String, String)>) -> Res<(String, String)> {
     let win = LoginWindow::open(app, "Sign in to Roblox · Lowdy", prefill, None)?;
     let result = wait_for_cookie(app, &win.label).await;
-    win.close(app);
-    result
+    if result.is_ok() {
+        // Let the page finish signing in before its window goes.
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+    let profile = win.close(app, result.is_ok());
+    Ok((result?, profile))
 }
 
-/// A Roblox sign-in window with its own throwaway browser profile.
+/// A Roblox sign-in window with its own browser profile.
 struct LoginWindow {
     label: String,
-    profile: std::path::PathBuf,
+    profile: String,
+}
+
+/// Roblox itself, plus the two services its login page can sign in with.
+fn allowed_at_login(u: &tauri::Url) -> bool {
+    let host = u.host_str().unwrap_or("");
+    u.scheme() == "about" || (u.scheme() == "https" && (host == "roblox.com" || host.ends_with(".roblox.com") || host == "accounts.google.com" || host == "appleid.apple.com"))
 }
 
 impl LoginWindow {
@@ -400,19 +457,18 @@ impl LoginWindow {
             return Err(AppError::Locked);
         }
         let label = format!("login-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
-        let profile = app.path().app_data_dir()?.join("tmp-login").join(uuid::Uuid::new_v4().to_string());
-        let _ = std::fs::create_dir_all(&profile);
+        let profile = format!("login-{}", uuid::Uuid::new_v4().simple());
+        let dir = app.path().app_data_dir()?.join("browser").join(&profile);
+        let _ = std::fs::create_dir_all(&dir);
         let url: tauri::Url = "https://www.roblox.com/login".parse().unwrap();
         let mut builder = WebviewWindowBuilder::new(app, &label, WebviewUrl::External(url))
             .title(title)
             .inner_size(560.0, 880.0)
             .center()
-            .data_directory(profile.clone())
-            .on_navigation(|u| {
-                // WebAuthn security-key / passkey / phone-QR flows are handled by the
-                // OS and don't navigate away, so keeping this to Roblox is safe.
-                u.scheme() == "about" || u.host_str().map(|h| h == "roblox.com" || h.ends_with(".roblox.com")).unwrap_or(false)
-            });
+            .data_directory(dir)
+            // WebAuthn security-key / passkey / phone-QR flows are handled by the
+            // OS and don't navigate away.
+            .on_navigation(allowed_at_login);
         if let Some(js) = script {
             builder = builder.initialization_script(js);
         }
@@ -439,22 +495,26 @@ impl LoginWindow {
         Ok(Self { label, profile })
     }
 
-    fn close(self, app: &AppHandle) {
+    /// Close the window and return its profile's name. Without `keep`, the
+    /// profile is deleted.
+    fn close(self, app: &AppHandle, keep: bool) -> String {
         if let Some(w) = app.get_webview_window(&self.label) {
             let _ = w.close();
         }
-        // Clean up the throwaway profile once the webview has released it.
-        tauri::async_runtime::spawn(async move {
-            tokio::time::sleep(Duration::from_secs(3)).await;
-            let _ = std::fs::remove_dir_all(&self.profile);
-        });
+        if !keep {
+            if let Ok(dir) = app.path().app_data_dir() {
+                remove_dir_soon(dir.join("browser").join(&self.profile));
+            }
+        }
+        self.profile
     }
 }
 
 #[tauri::command]
 pub async fn add_account_browser(app: AppHandle) -> Res<AccountMeta> {
-    let cookie = capture_login(&app, None).await?;
+    let (cookie, profile) = capture_login(&app, None).await?;
     let (meta, _) = add_by_cookie(&app, &cookie, Extras::default()).await?;
+    keep_profile(&app, meta.user_id, profile)?;
     changed(&app);
     Ok(meta)
 }
@@ -489,16 +549,20 @@ pub async fn add_account_login(app: AppHandle, username: String, password: Strin
 async fn password_sign_in(app: &AppHandle, username: &str, password: &str) -> Res<(AuthUser, AccountMeta, bool)> {
     let st = app.state::<AppState>();
     // Fast path: Roblox signs us straight in with no challenge.
-    let cookie = match st.rbx.login(username, password).await? {
-        Some(c) => c,
+    let (cookie, profile) = match st.rbx.login(username, password).await? {
+        Some(c) => (c, None),
         None => {
             // 2-step or captcha: let the person finish in a real Roblox window.
             st.log(app, "info", format!("Roblox needs a verification step for {username}. Finish it in the window that opened."));
-            capture_login(app, Some((username.to_string(), password.to_string()))).await?
+            let (cookie, profile) = capture_login(app, Some((username.to_string(), password.to_string()))).await?;
+            (cookie, Some(profile))
         }
     };
     let user = st.rbx.authenticated(&cookie).await?;
     let (meta, added) = upsert(&st, &st.rbx.current(&cookie), &user, Extras::default())?;
+    if let Some(p) = profile {
+        keep_profile(app, user.id, p)?;
+    }
     Ok((user, meta, added))
 }
 
@@ -511,10 +575,12 @@ pub async fn relogin_account(app: AppHandle, id: String) -> Res<()> {
     let Some(creds) = creds else {
         return fail("This account has no saved password. Use \"Log in again\" to sign in through Roblox.");
     };
-    let cookie = match st.rbx.login(&creds.username, &creds.password).await {
-        Ok(Some(c)) => c,
-        Ok(None) => capture_login(&app, Some((creds.username.clone(), creds.password.clone()))).await?,
-        Err(e) => return Err(e),
+    let (cookie, profile) = match st.rbx.login(&creds.username, &creds.password).await? {
+        Some(c) => (c, None),
+        None => {
+            let (cookie, profile) = capture_login(&app, Some((creds.username.clone(), creds.password.clone()))).await?;
+            (cookie, Some(profile))
+        }
     };
     let user = st.rbx.authenticated(&cookie).await?;
     let expected = st.read(|d| Ok(d.account(&id)?.meta.clone()))?;
@@ -522,6 +588,9 @@ pub async fn relogin_account(app: AppHandle, id: String) -> Res<()> {
         return fail(format!("You signed in as {}, not {}. Nothing was changed.", user.name, expected.username));
     }
     upsert(&st, &st.rbx.current(&cookie), &user, Extras::default())?;
+    if let Some(p) = profile {
+        keep_profile(&app, user.id, p)?;
+    }
     enrich(&st, &id).await;
     st.log(&app, "info", format!("Signed {} back in.", user.name));
     changed(&app);
@@ -606,8 +675,7 @@ async fn create_passkey(app: &AppHandle, cookie: &str) -> Res<Option<String>> {
 
 /// Has the person sign in for real, then adds the passkey with that sign-in.
 /// Copying the saved session into a window isn't enough: Roblox's settings page
-/// came up blank with "An unknown error occurred", most likely because its
-/// pages sign requests with a key that stays in the browser that logged in.
+/// came up blank with "An unknown error occurred" (see `keep_profile`).
 async fn create_passkey_in_window(app: &AppHandle, id: &str) -> Res<String> {
     let st = app.state::<AppState>();
     let (meta, creds) = st.read(|d| {
@@ -617,18 +685,24 @@ async fn create_passkey_in_window(app: &AppHandle, id: &str) -> Res<String> {
     let prefill = creds.map(|c| (c.username, c.password)).unwrap_or_else(|| (meta.username.clone(), String::new()));
     let title = format!("Sign in as {} to save a passkey · Lowdy", meta.username);
     let win = LoginWindow::open(app, &title, Some(prefill), Some(passkey::WINDOWS_ONLY_JS))?;
-    let result = passkey_after_login(app, &win.label, &meta).await;
-    win.close(app);
+    let mut signed_in = false;
+    let result = passkey_after_login(app, &win.label, &meta, &mut signed_in).await;
+    // The sign-in is good even if no passkey came of it.
+    let profile = win.close(app, signed_in);
+    if signed_in {
+        keep_profile(app, meta.user_id, profile)?;
+    }
     result
 }
 
-async fn passkey_after_login(app: &AppHandle, label: &str, meta: &AccountMeta) -> Res<String> {
+async fn passkey_after_login(app: &AppHandle, label: &str, meta: &AccountMeta, signed_in: &mut bool) -> Res<String> {
     let st = app.state::<AppState>();
     let cookie = wait_for_cookie(app, label).await?;
     let user = st.rbx.authenticated(&cookie).await?;
     if user.id != meta.user_id {
         return fail(format!("You signed in as {}, not {}. No passkey was saved.", user.name, meta.username));
     }
+    *signed_in = true;
     let before = st.rbx.passkey_ids(&cookie).await?;
     // Having just signed in is often all the proof Roblox wants.
     if let Some(k) = create_passkey(app, &cookie).await? {
@@ -643,8 +717,10 @@ async fn passkey_after_login(app: &AppHandle, label: &str, meta: &AccountMeta) -
         let _ = w.set_focus();
     }
     let deadline = now_ms() + 10 * 60_000;
+    let mut agreed = 0;
     loop {
         tokio::time::sleep(Duration::from_secs(4)).await;
+        finish_agreeing(app, label, &meta.label(), &cookie, &mut agreed).await;
         // Look at the window before the list, so a passkey added just before
         // the window closed still counts.
         let open = app.get_webview_window(label).is_some();
@@ -726,7 +802,7 @@ pub async fn open_account_browser(app: AppHandle, id: String) -> Res<()> {
     }
     // A persistent, per-account profile so each account keeps its own logged-in
     // session and they don't clobber each other.
-    let dir = app.path().app_data_dir()?.join("browser").join(&id);
+    let dir = app.path().app_data_dir()?.join("browser").join(profile_name(&meta));
     let _ = std::fs::create_dir_all(&dir);
 
     // Start on a real Roblox page (logged out) so WebView2 initializes its core
@@ -737,83 +813,188 @@ pub async fn open_account_browser(app: AppHandle, id: String) -> Res<()> {
         .inner_size(1200.0, 820.0)
         .center()
         .data_directory(dir)
+        // Room for a whole page's requests, for `PAGE_ERRORS_JS`.
+        .initialization_script("try{performance.setResourceTimingBufferSize(3000)}catch(e){}")
         .build()?;
 
-    // Inject the session cookie on the UI thread, retrying until WebView2's core
-    // is ready and the cookie is actually present in the jar, then load /home.
     let app2 = app.clone();
-    let label_report = meta.label();
     tauri::async_runtime::spawn(async move {
-        let home: tauri::Url = "https://www.roblox.com/home".parse().unwrap();
-        let site: tauri::Url = "https://www.roblox.com".parse().unwrap();
-        let mut injected = false;
-        for _ in 0..24 {
-            tokio::time::sleep(Duration::from_millis(500)).await;
-            let Some(win) = app2.get_webview_window(&label) else { return };
-
-            let w_set = win.clone();
-            let cookie_val = cookie.clone();
-            let _ = app2.run_on_main_thread(move || {
-                // www-host cookie and apex-domain cookie, to cover how WebView2
-                // matches the leading-dot domain.
-                for domain in [".roblox.com", "www.roblox.com"] {
-                    let c = Cookie::build((".ROBLOSECURITY".to_string(), cookie_val.clone()))
-                        .domain(domain)
-                        .path("/")
-                        .secure(true)
-                        .http_only(true)
-                        .same_site(tauri::webview::cookie::SameSite::None)
-                        .max_age(tauri::webview::cookie::time::Duration::days(365))
-                        .build();
-                    let _ = w_set.set_cookie(c);
-                }
-            });
-            tokio::time::sleep(Duration::from_millis(250)).await;
-
-            let w_chk = win.clone();
-            let site2 = site.clone();
-            let present = tauri::async_runtime::spawn_blocking(move || {
-                w_chk.cookies_for_url(site2).map(|cs| cs.iter().any(|c| c.name() == ".ROBLOSECURITY")).unwrap_or(false)
-            })
-            .await
-            .unwrap_or(false);
-
-            if present {
-                injected = true;
-                let w_go = win.clone();
-                let home2 = home.clone();
-                let _ = app2.run_on_main_thread(move || {
-                    let _ = w_go.navigate(home2);
-                });
-                break;
-            }
-        }
         let st = app2.state::<AppState>();
-        if injected {
-            st.log(&app2, "info", format!("Opened browser for {label_report} (session injected)."));
-            keep_browser_session(&app2, &label, meta.user_id, cookie).await;
-        } else {
-            st.log(&app2, "error", format!("Couldn't inject the session cookie into the browser for {label_report}. The window is on the Roblox login page; please tell Lowdy's developer."));
+        let name = meta.label();
+        // A profile that's already signed in to this account keeps its session.
+        let own = own_session(&app2, &label, &meta, &cookie).await;
+        let in_use = own.clone().unwrap_or(cookie);
+        if app2.get_webview_window(&label).is_none() {
+            return;
         }
+        if own.is_none() && !inject_session(&app2, &label, &in_use).await {
+            st.log(&app2, "error", format!("Couldn't sign the browser in as {name}. You can sign in by hand in its window; Lowdy keeps that sign-in for next time."));
+            return;
+        }
+        if let Some(w) = app2.get_webview_window(&label) {
+            let _ = w.navigate("https://www.roblox.com/home".parse().unwrap());
+        }
+        st.log(&app2, "info", format!("Opened browser for {name} ({}).", if own.is_some() { "already signed in" } else { "saved session copied in" }));
+        keep_browser_session(&app2, &label, &name, meta.user_id, in_use).await;
     });
     Ok(())
 }
 
-/// Roblox can replace the session inside the browser window too. Watch for that
-/// while the window is open, so the account in Lowdy doesn't keep the old one.
-async fn keep_browser_session(app: &AppHandle, label: &str, user_id: u64, mut last: String) {
-    let site: tauri::Url = "https://www.roblox.com".parse().unwrap();
-    loop {
-        tokio::time::sleep(Duration::from_secs(10)).await;
-        let Some(win) = app.get_webview_window(label) else { return };
-        let site = site.clone();
-        let found = tauri::async_runtime::spawn_blocking(move || {
-            win.cookies_for_url(site).ok()?.into_iter().find(|c| c.name() == ".ROBLOSECURITY").map(|c| c.value().to_string())
-        })
+/// Every .ROBLOSECURITY cookie a window would send to www.roblox.com, or `None`
+/// if they couldn't be read (the window may still be starting).
+async fn window_sessions(app: &AppHandle, label: &str) -> Option<Vec<Cookie<'static>>> {
+    let win = app.get_webview_window(label)?;
+    // Reading cookies may block, so do it off the async runtime.
+    tauri::async_runtime::spawn_blocking(move || win.cookies_for_url("https://www.roblox.com".parse().unwrap()).ok())
         .await
         .ok()
-        .flatten();
-        let Some(new) = found.filter(|c| c.len() > 50 && *c != last) else { continue };
+        .flatten()
+        .map(|cs| cs.into_iter().filter(|c| c.name() == ".ROBLOSECURITY" && c.value().len() > 50).collect())
+}
+
+/// Lowdy used to add a second copy of the session for www.roblox.com alone.
+/// Roblox only ever replaces the one for all of roblox.com, so the copy went
+/// stale and was sent next to the real one.
+fn is_extra_copy(c: &Cookie) -> bool {
+    c.domain().is_some_and(|d| d.trim_start_matches('.') == "www.roblox.com")
+}
+
+fn session_cookie(domain: &'static str, value: String) -> Cookie<'static> {
+    Cookie::build((".ROBLOSECURITY", value))
+        .domain(domain)
+        .path("/")
+        .secure(true)
+        .http_only(true)
+        .same_site(tauri::webview::cookie::SameSite::None)
+        .max_age(tauri::webview::cookie::time::Duration::days(365))
+        .build()
+}
+
+/// The session already in the window's profile, if it's the newest one for this
+/// account. `saved` is the session in the vault.
+async fn own_session(app: &AppHandle, label: &str, meta: &AccountMeta, saved: &str) -> Option<String> {
+    let mut found = None;
+    for _ in 0..10 {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        found = window_sessions(app, label).await;
+        if found.is_some() {
+            break;
+        }
+    }
+    let own = found?.into_iter().find(|c| !is_extra_copy(c))?.value().to_string();
+    // Only a real sign-in is worth more than the vault's session.
+    if own != saved && meta.browser_dir.is_none() {
+        return None;
+    }
+    let st = app.state::<AppState>();
+    let user = st.rbx.authenticated(&own).await.ok()?;
+    // Anything newer than what the window has must be copied in.
+    if user.id != meta.user_id || st.rbx.current(&own) != own {
+        return None;
+    }
+    remove_extra_copy(app, label);
+    Some(own)
+}
+
+fn remove_extra_copy(app: &AppHandle, label: &str) {
+    if let Some(w) = app.get_webview_window(label) {
+        let _ = app.run_on_main_thread(move || {
+            let _ = w.delete_cookie(session_cookie("www.roblox.com", String::new()));
+        });
+    }
+}
+
+/// Copy a session into a window, retrying until WebView2 is ready and the
+/// cookie shows up in its jar.
+async fn inject_session(app: &AppHandle, label: &str, session: &str) -> bool {
+    remove_extra_copy(app, label);
+    for _ in 0..24 {
+        let Some(win) = app.get_webview_window(label) else { return false };
+        let value = session.to_string();
+        let _ = app.run_on_main_thread(move || {
+            let _ = win.set_cookie(session_cookie(".roblox.com", value));
+        });
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        if window_sessions(app, label).await.is_some_and(|cs| cs.iter().any(|c| c.value() == session)) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Lists roblox.com requests on the current page whose last answer was an error,
+/// as "status host/path" with ids and query strings left out.
+const PAGE_ERRORS_JS: &str = r#"(function(){try{var m={};
+performance.getEntriesByType('resource').forEach(function(e){
+  if(!e.responseStatus)return;var u=new URL(e.name);
+  if(!/(^|\.)roblox\.com$/.test(u.hostname))return;
+  m[u.hostname+u.pathname.replace(/\d{3,}/g,'#')]=e.responseStatus;});
+return Object.keys(m).filter(function(k){return m[k]>=400}).map(function(k){return m[k]+' '+k.slice(0,120)}).slice(0,10);
+}catch(e){return []}})()"#;
+
+/// When I Agree was last pressed on this page's "Updated Agreements" pop-up
+/// without Roblox accepting it, or 0. Its page hides that failure and shows the
+/// pop-up again next time; it only clears the flag here once accepting worked.
+const FAILED_AGREE_JS: &str = r#"(function(){try{
+var s=JSON.parse(localStorage.getItem('Roblox.UserAgreements'));
+if(!s||!s.doesUserNeedToAcceptAgreements)return 0;
+var e=performance.getEntriesByType('resource').filter(function(e){return e.name==='https://apis.roblox.com/user-agreements/v1/acceptances'}).pop();
+return e?Math.round(performance.timeOrigin+e.startTime):0;
+}catch(e){return 0}})()"#;
+
+/// Run a script in a window showing www.roblox.com and read its answer.
+async fn ask_page<T: serde::de::DeserializeOwned>(app: &AppHandle, label: &str, js: &str) -> Option<T> {
+    let win = app.get_webview_window(label)?;
+    if !win.url().is_ok_and(|u| u.host_str() == Some("www.roblox.com")) {
+        return None;
+    }
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    win.eval_with_callback(js, move |r| drop(tx.send(r))).ok()?;
+    let reply = tokio::time::timeout(Duration::from_secs(3), rx.recv()).await.ok()??;
+    serde_json::from_str(&reply).ok()
+}
+
+/// Requests Roblox refused on the page a window is showing.
+async fn page_errors(app: &AppHandle, label: &str) -> Vec<String> {
+    let list: Vec<String> = ask_page(app, label, PAGE_ERRORS_JS).await.unwrap_or_default();
+    list.into_iter().take(10).map(|l| l.chars().take(130).collect()).collect()
+}
+
+/// If the person pressed I Agree in a window and it failed there, accept the
+/// same agreements from Lowdy. `last` is the last press dealt with.
+async fn finish_agreeing(app: &AppHandle, label: &str, name: &str, cookie: &str, last: &mut u64) {
+    let pressed: u64 = ask_page(app, label, FAILED_AGREE_JS).await.unwrap_or(0);
+    if pressed == 0 || pressed == *last {
+        return;
+    }
+    *last = pressed;
+    let st = app.state::<AppState>();
+    match st.rbx.accept_agreements(cookie).await {
+        Ok(0) => {}
+        Ok(_) => st.log(app, "info", format!("Roblox didn't take I Agree in {name}'s window, so Lowdy sent it. The Updated Agreements pop-up shouldn't come back.")),
+        Err(e) => st.log(app, "error", format!("Roblox didn't accept I Agree for {name}, in its window or from Lowdy: {e}")),
+    }
+}
+
+/// Roblox can replace the session inside the browser window too. Watch for that
+/// while the window is open, so the account in Lowdy doesn't keep the old one.
+/// Also logs what Roblox refuses there, since its pages only say "unknown error".
+async fn keep_browser_session(app: &AppHandle, label: &str, name: &str, user_id: u64, mut last: String) {
+    let mut reported = std::collections::HashSet::new();
+    let mut agreed = 0;
+    loop {
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        if app.get_webview_window(label).is_none() {
+            return;
+        }
+        finish_agreeing(app, label, name, &last, &mut agreed).await;
+        let errors: Vec<String> = page_errors(app, label).await.into_iter().filter(|e| reported.len() < 30 && reported.insert(e.clone())).collect();
+        if !errors.is_empty() {
+            app.state::<AppState>().log(app, "info", format!("Roblox refused requests in {name}'s browser: {}", errors.join(", ")));
+        }
+        let found = window_sessions(app, label).await.unwrap_or_default();
+        let found = found.into_iter().find(|c| !is_extra_copy(c)).map(|c| c.value().to_string());
+        let Some(new) = found.filter(|c| *c != last) else { continue };
         let st = app.state::<AppState>();
         match st.rbx.authenticated(&new).await {
             // Still the same account, so this is its newest session.
@@ -1182,6 +1363,8 @@ pub fn reorder_accounts(app: AppHandle, st: St, ids: Vec<String>) -> Res<()> {
 
 #[tauri::command]
 pub fn remove_accounts(app: AppHandle, st: St, ids: Vec<String>) -> Res<()> {
+    let own_profiles: Vec<String> =
+        st.read(|d| Ok(d.accounts.iter().filter(|a| ids.contains(&a.meta.id)).filter_map(|a| a.meta.browser_dir.clone()).collect()))?;
     st.write(|d| {
         d.accounts.retain(|a| !ids.contains(&a.meta.id));
         for p in d.presets.iter_mut() {
@@ -1199,6 +1382,9 @@ pub fn remove_accounts(app: AppHandle, st: St, ids: Vec<String>) -> Res<()> {
             if uuid::Uuid::try_parse(id).is_ok() && profile.exists() {
                 remove_dir_soon(profile);
             }
+        }
+        for name in own_profiles.iter().filter(|n| is_login_profile(n)) {
+            remove_dir_soon(dir.join("browser").join(name));
         }
     }
     {
@@ -1832,10 +2018,14 @@ pub async fn test_notification(app: AppHandle) -> Res<()> {
 /// state, "trust this device"). The next "Open in browser" starts fresh.
 #[tauri::command]
 pub fn clear_browser_session(app: AppHandle, id: String) -> Res<()> {
-    app.state::<AppState>().read(|d| d.account(&id).map(|_| ()))?;
+    let own = app.state::<AppState>().write(|d| Ok(d.account_mut(&id)?.meta.browser_dir.take()))?;
     let label = browser_label(&id);
     close_browsers(&app, |l| l == label);
-    remove_dir_soon(app.path().app_data_dir()?.join("browser").join(&id));
+    let dir = app.path().app_data_dir()?.join("browser");
+    if let Some(name) = own.filter(|n| is_login_profile(n)) {
+        remove_dir_soon(dir.join(name));
+    }
+    remove_dir_soon(dir.join(&id));
     Ok(())
 }
 
@@ -1845,6 +2035,26 @@ mod tests {
 
     fn account(id: &str, user_id: u64, cookie: &str) -> Account {
         Account { meta: AccountMeta { id: id.into(), user_id, ..Default::default() }, cookie: cookie.into(), ..Default::default() }
+    }
+
+    #[test]
+    fn only_uses_its_own_profile_folders() {
+        let mut m = AccountMeta { id: "abc".into(), ..Default::default() };
+        assert_eq!(profile_name(&m), "abc");
+        let own = format!("login-{}", uuid::Uuid::new_v4().simple());
+        m.browser_dir = Some(own.clone());
+        assert_eq!(profile_name(&m), own);
+        for bad in ["login-../../x", "..", "login-", &format!("login-{}", "/".repeat(32))] {
+            m.browser_dir = Some(bad.to_string());
+            assert_eq!(profile_name(&m), "abc");
+        }
+    }
+
+    #[test]
+    fn login_window_stays_on_sign_in_sites() {
+        let ok = |u: &str| allowed_at_login(&u.parse().unwrap());
+        assert!(ok("https://www.roblox.com/login") && ok("https://accounts.google.com/o/oauth2") && ok("https://appleid.apple.com/auth"));
+        assert!(!ok("https://evilroblox.com") && !ok("https://roblox.com.evil.com") && !ok("http://www.roblox.com") && !ok("https://google.com"));
     }
 
     #[test]

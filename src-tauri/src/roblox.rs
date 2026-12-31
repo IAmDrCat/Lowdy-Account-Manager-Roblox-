@@ -458,6 +458,26 @@ impl Rbx {
         Ok(Some(resp))
     }
 
+    /// Accept the agreements Roblox's "Updated Agreements" pop-up is showing this
+    /// account, the way the pop-up does. Only call this once the person has
+    /// pressed I Agree. Returns how many there were.
+    pub async fn accept_agreements(&self, cookie: &str) -> Res<usize> {
+        #[derive(serde::Deserialize)]
+        struct Agreement {
+            id: String,
+        }
+        const API: &str = "https://apis.roblox.com/user-agreements/v1";
+        let list: Vec<Agreement> = self.json(Some(cookie), Method::GET, &format!("{API}/agreements-resolution/web"), None).await?;
+        if !list.is_empty() {
+            let ids: Vec<Value> = list.iter().map(|a| serde_json::json!({ "agreementId": a.id })).collect();
+            let resp = self.send(Some(cookie), Method::POST, &format!("{API}/acceptances"), Some(&serde_json::json!({ "acceptances": ids })), None).await?;
+            if !resp.status().is_success() {
+                return fail(format!("Roblox answered {}.", resp.status()));
+            }
+        }
+        Ok(list.len())
+    }
+
     /// Signs the account out everywhere else and returns a fresh cookie.
     pub async fn rotate_cookie(&self, cookie: &str) -> Res<String> {
         let resp = self

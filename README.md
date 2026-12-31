@@ -17,7 +17,7 @@ It's a from-scratch alternative to ic3w0lf's Roblox Account Manager with a moder
 - Folders (drag accounts onto them), tags, colors, favorites, aliases, notes, custom drag-to-reorder.
 - Instant search across names, tags, notes and IDs, plus filters (In game, Online, Running, Auto-rejoin, Expired) and sorting.
 - Multi-select (click, Ctrl-click, Shift-click, Ctrl+A) with bulk launch, move, tag, auto-rejoin, check and remove.
-- "Open in browser" opens roblox.com already signed in as that account, in an isolated window.
+- "Open in browser" opens roblox.com already signed in as that account, in an isolated window. If you signed in to Roblox in a Lowdy window, that sign-in is kept and used.
 - "Sign out other sessions" kills every other login for an account (e.g. if a cookie leaked) and keeps Lowdy signed in.
 
 **Launching**
