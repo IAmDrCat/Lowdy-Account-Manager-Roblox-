@@ -12,16 +12,48 @@ use serde_json::{json, Value};
 
 const ORIGIN: &str = "https://www.roblox.com";
 
+/// The kinds of key Windows can be relied on to sign with: ES256 and RS256.
+/// Windows Hello also agrees to make others, such as ES384, but some PCs'
+/// security chips then refuse to use them, and every sign-in ends in "There was
+/// a problem signing in with your passkey".
+const ALGORITHMS: [i32; 2] = [-7, -257];
+
+/// Makes a Roblox page ask for the same kinds of key, in every Lowdy window.
+pub const ALGORITHMS_JS: &str = r#"(function(){
+  var c=navigator.credentials; if(!c) return;
+  var create=c.create.bind(c);
+  c.create=function(o){
+    var p=o&&o.publicKey&&o.publicKey.pubKeyCredParams;
+    if(p&&p.length){
+      var ok=[-7,-257].map(function(a){return Array.prototype.find.call(p,function(x){return x.alg===a})}).filter(Boolean);
+      if(ok.length) o=Object.assign({},o,{publicKey:Object.assign({},o.publicKey,{pubKeyCredParams:ok})});
+    }
+    return create(o);
+  };
+})();"#;
+
 /// Makes a Roblox window offer only the passkey manager built into Windows,
 /// instead of phones and security keys. Used when Roblox wants the person to
 /// confirm something first, so the passkey has to be made on its own page.
-pub const WINDOWS_ONLY_JS: &str = r#"(function(){
+/// `old` is the saved passkey the new one may replace.
+pub fn windows_only_js(old: Option<&str>) -> String {
+    let old = old.and_then(|k| unb64(k).ok()).map(|k| b64(&k)).unwrap_or_default();
+    WINDOWS_ONLY_JS.replace("OLD_ID", &old)
+}
+
+const WINDOWS_ONLY_JS: &str = r#"(function(){
   var c=navigator.credentials; if(!c) return;
-  var create=c.create.bind(c), get=c.get.bind(c);
+  var create=c.create.bind(c), get=c.get.bind(c), old='OLD_ID';
+  var id=function(b){
+    var u=b.buffer?new Uint8Array(b.buffer,b.byteOffset,b.byteLength):new Uint8Array(b);
+    return btoa(String.fromCharCode.apply(null,u)).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,'');
+  };
   c.create=function(o){
     if(o&&o.publicKey){
-      var s=Object.assign({},o.publicKey.authenticatorSelection,{authenticatorAttachment:'platform',residentKey:'required',requireResidentKey:true});
-      o=Object.assign({},o,{publicKey:Object.assign({},o.publicKey,{authenticatorSelection:s,hints:['client-device']})});
+      var k=o.publicKey, s=Object.assign({},k.authenticatorSelection,{authenticatorAttachment:'platform',residentKey:'required',requireResidentKey:true});
+      var n=Object.assign({},k,{authenticatorSelection:s,hints:['client-device']});
+      if(old&&k.excludeCredentials) n.excludeCredentials=Array.prototype.filter.call(k.excludeCredentials,function(x){return id(x.id)!==old});
+      o=Object.assign({},o,{publicKey:n});
     }
     return create(o);
   };
@@ -104,10 +136,11 @@ fn ids(list: &Value) -> Res<Vec<Vec<u8>>> {
 pub fn parse_create(raw: &str) -> Res<CreateRequest> {
     let o = options(raw)?;
     let user_name = o["user"]["name"].as_str().unwrap_or("Roblox").to_string();
-    let mut algorithms: Vec<i32> =
-        o["pubKeyCredParams"].as_array().into_iter().flatten().filter_map(|p| p["alg"].as_i64()).map(|a| a as i32).collect();
+    let offered: Vec<i64> = o["pubKeyCredParams"].as_array().into_iter().flatten().filter_map(|p| p["alg"].as_i64()).collect();
+    // No list at all means the WebAuthn defaults, which are these two.
+    let algorithms: Vec<i32> = ALGORITHMS.into_iter().filter(|a| offered.is_empty() || offered.contains(&i64::from(*a))).collect();
     if algorithms.is_empty() {
-        algorithms = vec![-7, -257]; // the WebAuthn defaults: ES256 and RS256
+        return fail("Roblox asked for a kind of passkey Windows can't reliably use.");
     }
     let user_id = unb64(o["user"]["id"].as_str().unwrap_or(""))?;
     if user_id.is_empty() {
@@ -258,7 +291,7 @@ mod imp {
         }
         fail(match hr as u32 {
             0x8009_0036 | 0x8007_04C7 => "Windows passkey cancelled.".to_string(),
-            0x8009_000F => "This PC already has a passkey for this account.".to_string(),
+            0x8009_000F => "This PC already has a passkey for this account. If it doesn't work, delete it in Windows Settings > Accounts > Passkeys, then save a new one.".to_string(),
             0x8009_0011 => "No matching Roblox passkey was found on this PC.".to_string(),
             0x8007_05B4 => "The Windows passkey prompt timed out. Try again.".to_string(),
             code => format!("Windows couldn't use a passkey (error 0x{code:08X})."),
@@ -388,7 +421,12 @@ mod imp {
 
         let mut out = null_mut();
         unsafe {
-            check((api.get)(hwnd as *mut c_void, rp_id.as_ptr(), &data, &opts, &mut out))?;
+            let hr = (api.get)(hwnd as *mut c_void, rp_id.as_ptr(), &data, &opts, &mut out);
+            // Windows reports closing its own error message as a cancel too.
+            if hr as u32 == 0x8009_0036 || hr as u32 == 0x8007_04C7 {
+                return fail("Windows passkey sign-in stopped. If Windows said something went wrong, that passkey can't be used on this PC. Log in another way, then save a new one.");
+            }
+            check(hr)?;
             if out.is_null() {
                 return fail("Windows didn't return a passkey sign-in.");
             }
@@ -447,6 +485,21 @@ mod tests {
         assert_eq!(r.algorithms, vec![-7]);
         assert_eq!(r.exclude, vec![vec![1, 2]]);
         assert_eq!(r.attestation, "none");
+    }
+
+    #[test]
+    fn asks_only_for_keys_windows_can_sign_with() {
+        let list = |l: &str| parse_create(&CREATE.replace(r#"[{"type":"public-key","alg":-7}]"#, l)).map(|r| r.algorithms);
+        assert_eq!(list(r#"[{"alg":-35},{"alg":-8},{"alg":-257},{"alg":-7}]"#).unwrap(), vec![-7, -257]);
+        assert_eq!(list("[]").unwrap(), vec![-7, -257]);
+        assert!(list(r#"[{"alg":-35}]"#).is_err());
+    }
+
+    #[test]
+    fn only_a_real_id_goes_into_the_page_script() {
+        assert!(windows_only_js(Some("AQI=")).contains("old='AQI'"));
+        assert!(windows_only_js(Some("';alert(1)//")).contains("old=''"));
+        assert!(windows_only_js(None).contains("old=''"));
     }
 
     #[test]

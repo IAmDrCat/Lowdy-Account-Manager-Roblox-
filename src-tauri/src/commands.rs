@@ -468,7 +468,8 @@ impl LoginWindow {
             .data_directory(dir)
             // WebAuthn security-key / passkey / phone-QR flows are handled by the
             // OS and don't navigate away.
-            .on_navigation(allowed_at_login);
+            .on_navigation(allowed_at_login)
+            .initialization_script(passkey::ALGORITHMS_JS);
         if let Some(js) = script {
             builder = builder.initialization_script(js);
         }
@@ -630,7 +631,7 @@ fn remember_passkey(st: &AppState, id: &str, passkey_id: String) -> Res<()> {
 pub async fn save_passkey(app: AppHandle, id: String) -> Res<()> {
     let st = app.state::<AppState>();
     let (cookie, meta) = st.secret(&id)?;
-    let passkey_id = match create_passkey(&app, &cookie).await? {
+    let passkey_id = match create_passkey(&app, &cookie, meta.passkey_id.as_deref()).await? {
         Some(k) => k,
         None => {
             st.log(&app, "info", format!("Roblox wants to check it's you before adding a passkey to {}. Add it in the window that opened.", meta.username));
@@ -645,12 +646,17 @@ pub async fn save_passkey(app: AppHandle, id: String) -> Res<()> {
 
 /// Returns the new passkey's id, or `None` when Roblox asks for a check that
 /// only the person can complete.
-async fn create_passkey(app: &AppHandle, cookie: &str) -> Res<Option<String>> {
+async fn create_passkey(app: &AppHandle, cookie: &str, old: Option<&str>) -> Res<Option<String>> {
     let st = app.state::<AppState>();
     let Some(start) = st.rbx.passkey_create_start(cookie).await? else {
         return Ok(None);
     };
-    let req = passkey::parse_create(&start.options)?;
+    let mut req = passkey::parse_create(&start.options)?;
+    // Saving again is how a passkey that doesn't work gets replaced: Windows
+    // swaps it for the new one, unless it's told to refuse.
+    if let Some(old) = old.and_then(|k| passkey::unb64(k).ok()) {
+        req.exclude.retain(|k| *k != old);
+    }
     let client = passkey::client_data("webauthn.create", &req.challenge);
     let client2 = client.clone();
     let made = passkey_prompt(app, move |hwnd| passkey::create(hwnd, &req, &client2)).await?;
@@ -680,7 +686,8 @@ async fn create_passkey_in_window(app: &AppHandle, id: &str) -> Res<String> {
     let (cookie, meta) = st.secret(id)?;
     let before = st.rbx.passkey_ids(&cookie).await?;
     let label = format!("{}-passkey", browser_label(id));
-    account_window(app, &label, PASSKEY_TITLE, &meta, Some(passkey::WINDOWS_ONLY_JS))?;
+    let script = passkey::windows_only_js(meta.passkey_id.as_deref());
+    account_window(app, &label, PASSKEY_TITLE, &meta, Some(&script))?;
     if let Some((session, _)) = sign_window_in(app, &label, &meta, st.rbx.current(&cookie)).await {
         let result = add_passkey_on_page(app, &label, &meta, session, &before).await;
         close_browsers(app, |l| l == label);
@@ -694,7 +701,7 @@ async fn create_passkey_in_window(app: &AppHandle, id: &str) -> Res<String> {
     let creds = st.read(|d| Ok(d.account(id)?.login.clone()))?;
     let prefill = creds.map(|c| (c.username, c.password)).unwrap_or_else(|| (meta.username.clone(), String::new()));
     let title = format!("Sign in as {} to save a passkey · Lowdy", meta.username);
-    let win = LoginWindow::open(app, &title, Some(prefill), Some(passkey::WINDOWS_ONLY_JS))?;
+    let win = LoginWindow::open(app, &title, Some(prefill), Some(&script))?;
     let mut signed_in = false;
     let result = passkey_after_login(app, &win.label, &meta, &mut signed_in).await;
     // The sign-in is good even if no passkey came of it.
@@ -717,7 +724,7 @@ async fn passkey_after_login(app: &AppHandle, label: &str, meta: &AccountMeta, s
     *signed_in = true;
     let before = st.rbx.passkey_ids(&cookie).await?;
     // Having just signed in is often all the proof Roblox wants.
-    if let Some(k) = create_passkey(app, &cookie).await? {
+    if let Some(k) = create_passkey(app, &cookie, meta.passkey_id.as_deref()).await? {
         return Ok(k);
     }
     add_passkey_on_page(app, label, meta, cookie, &before).await
@@ -860,7 +867,8 @@ fn account_window(app: &AppHandle, label: &str, title: &str, meta: &AccountMeta,
         .center()
         .data_directory(dir)
         // Room for a whole page's requests, for `PAGE_ERRORS_JS`.
-        .initialization_script("try{performance.setResourceTimingBufferSize(3000)}catch(e){}");
+        .initialization_script("try{performance.setResourceTimingBufferSize(3000)}catch(e){}")
+        .initialization_script(passkey::ALGORITHMS_JS);
     if let Some(js) = script {
         b = b.initialization_script(js);
     }
