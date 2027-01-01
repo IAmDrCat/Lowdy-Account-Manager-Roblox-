@@ -1146,7 +1146,7 @@ async function addPasskey() {
 async function savePasskey() {
   const a = acct(S.drawer);
   if (!a || S.savingPasskey) return;
-  if (a.passkeyId && !(await confirmBox('Save another passkey?', 'Lowdy already saved a Windows passkey for this account. Only do this if you deleted it from Windows.', 'Save passkey', false))) return;
+  if (a.passkeyId && !(await confirmBox('Save another passkey?', 'Do this if the saved passkey stopped working or you deleted it. The new one replaces it in Windows. The old one may stay listed in your Roblox settings, where you can remove it.', 'Save passkey', false))) return;
   S.savingPasskey = true;
   toast('Confirm with Windows Hello. If a Roblox window opens, choose Add Passkey under Login Methods.', 'info', 9000);
   try {
