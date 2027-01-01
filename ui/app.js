@@ -1227,7 +1227,7 @@ async function openBitwarden() {
         });
         if (!v) return null;
         await api('bitwarden_install');
-        if ((await api('bitwarden_status')).status === 'missing') toast("Bitwarden's tool still isn't installed.", 'error', 6000);
+        if ((await api('bitwarden_status')).status === 'missing') toast("Lowdy can't find Bitwarden's tool. If it did install, quit Lowdy from the tray and open it again.", 'error', 9000);
       } else if (st.status === 'unauthenticated') {
         const v = await modal({
           title: 'Sign in to Bitwarden',

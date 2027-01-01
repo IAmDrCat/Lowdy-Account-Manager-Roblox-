@@ -64,9 +64,26 @@ pub fn find() -> Option<PathBuf> {
             dirs.push(Path::new(&base).join(sub));
         }
     }
+    // Without the right to make symlinks, winget leaves `bw` in its package folder.
+    for (var, sub) in [("LOCALAPPDATA", r"Microsoft\WinGet\Packages"), ("ProgramFiles", r"WinGet\Packages")] {
+        if let Some(base) = std::env::var_os(var) {
+            dirs.extend(winget_packages(&Path::new(&base).join(sub)));
+        }
+    }
     let names: &[&str] = if cfg!(windows) { &["bw.exe", "bw.cmd"] } else { &["bw"] };
     // Relative PATH entries would run whatever sits in the current folder.
     dirs.iter().filter(|d| d.is_absolute()).flat_map(|d| names.iter().map(move |n| d.join(n))).find(|p| p.is_file())
+}
+
+/// Bitwarden's folders among winget's packages, like
+/// `Bitwarden.CLI_Microsoft.Winget.Source_8wekyb3d8bbwe`.
+fn winget_packages(packages: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(packages) else { return vec![] };
+    let ours = |e: &std::fs::DirEntry| {
+        let name = e.file_name().to_string_lossy().to_ascii_lowercase();
+        name == "bitwarden.cli" || name.starts_with("bitwarden.cli_")
+    };
+    entries.flatten().filter(ours).map(|e| e.path()).collect()
 }
 
 fn found() -> Res<PathBuf> {
@@ -308,6 +325,18 @@ mod tests {
         let e = parse_reply("{\"success\":false,\"message\":\"You are not logged in.\"}").unwrap_err();
         assert_eq!(e.to_string(), "Bitwarden: You are not logged in.");
         assert!(parse_reply("").is_err());
+    }
+
+    #[test]
+    fn finds_wingets_package_folder() {
+        let dir = std::env::temp_dir().join(format!("lowdy-winget-{}", uuid::Uuid::new_v4()));
+        let ours = dir.join("Bitwarden.CLI_Microsoft.Winget.Source_8wekyb3d8bbwe");
+        for d in [&ours, &dir.join("Bitwarden.CLIENT_x"), &dir.join("Other.Tool_x")] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        assert_eq!(winget_packages(&dir), [ours]);
+        assert!(winget_packages(&dir.join("missing")).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
