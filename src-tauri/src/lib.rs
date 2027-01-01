@@ -1,4 +1,5 @@
 mod bitwarden;
+mod clipboard;
 mod commands;
 mod error;
 mod extras;

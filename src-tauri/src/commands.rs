@@ -713,6 +713,7 @@ async fn create_passkey_in_window(app: &AppHandle, id: &str) -> Res<String> {
 }
 
 const PASSKEY_TITLE: &str = "Choose Add Passkey under Login Methods · Lowdy";
+const PASSKEY_TITLE_COPIED: &str = "Choose Add Passkey under Login Methods · Password copied, press Ctrl+V to paste it · Lowdy";
 
 async fn passkey_after_login(app: &AppHandle, label: &str, meta: &AccountMeta, signed_in: &mut bool) -> Res<String> {
     let st = app.state::<AppState>();
@@ -734,8 +735,12 @@ async fn passkey_after_login(app: &AppHandle, label: &str, meta: &AccountMeta, s
 /// that isn't in `before`. Returns its id.
 async fn add_passkey_on_page(app: &AppHandle, label: &str, meta: &AccountMeta, session: String, before: &[String]) -> Res<String> {
     let st = app.state::<AppState>();
+    // Roblox asks for the password here, so have a saved one ready to paste. It
+    // leaves the clipboard again when this returns.
+    let password = st.read(|d| Ok(d.account(&meta.id)?.login.as_ref().map(|l| l.password.clone())))?.filter(|p| !p.is_empty());
+    let copied = password.and_then(|p| crate::clipboard::copy_secret(main_hwnd(app), &p));
     if let Some(w) = app.get_webview_window(label) {
-        let _ = w.set_title(PASSKEY_TITLE);
+        let _ = w.set_title(if copied.is_some() { PASSKEY_TITLE_COPIED } else { PASSKEY_TITLE });
         let _ = w.set_size(tauri::LogicalSize::new(1100.0, 820.0));
         let _ = w.center();
         w.navigate("https://www.roblox.com/my/account#!/info".parse().unwrap())?;
