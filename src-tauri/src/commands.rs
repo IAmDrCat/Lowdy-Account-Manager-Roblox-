@@ -229,7 +229,7 @@ fn keep_profile(app: &AppHandle, user_id: u64, name: String) -> Res<()> {
     })?;
     if let Some((label, old)) = old {
         // A window still open on the old profile would show the old sign-in.
-        close_browsers(app, |l| l == label);
+        close_browsers(app, |l| l.starts_with(&label));
         remove_dir_soon(app.path().app_data_dir()?.join("browser").join(old));
     }
     Ok(())
@@ -633,7 +633,7 @@ pub async fn save_passkey(app: AppHandle, id: String) -> Res<()> {
     let passkey_id = match create_passkey(&app, &cookie).await? {
         Some(k) => k,
         None => {
-            st.log(&app, "info", format!("Roblox wants to check it's you before adding a passkey to {}. Use the sign-in window that opened.", meta.username));
+            st.log(&app, "info", format!("Roblox wants to check it's you before adding a passkey to {}. Add it in the window that opened.", meta.username));
             create_passkey_in_window(&app, &id).await?
         }
     };
@@ -673,15 +673,25 @@ async fn create_passkey(app: &AppHandle, cookie: &str) -> Res<Option<String>> {
     result.map(|_| None)
 }
 
-/// Has the person sign in for real, then adds the passkey with that sign-in.
-/// Copying the saved session into a window isn't enough: Roblox's settings page
-/// came up blank with "An unknown error occurred" (see `keep_profile`).
+/// Lets the person add the passkey on Roblox's settings page, in the account's
+/// own browser. Only asks for a new sign-in if that browser can't be signed in.
 async fn create_passkey_in_window(app: &AppHandle, id: &str) -> Res<String> {
     let st = app.state::<AppState>();
-    let (meta, creds) = st.read(|d| {
-        let a = d.account(id)?;
-        Ok((a.meta.clone(), a.login.clone()))
-    })?;
+    let (cookie, meta) = st.secret(id)?;
+    let before = st.rbx.passkey_ids(&cookie).await?;
+    let label = format!("{}-passkey", browser_label(id));
+    account_window(app, &label, PASSKEY_TITLE, &meta, Some(passkey::WINDOWS_ONLY_JS))?;
+    if let Some((session, _)) = sign_window_in(app, &label, &meta, st.rbx.current(&cookie)).await {
+        let result = add_passkey_on_page(app, &label, &meta, session, &before).await;
+        close_browsers(app, |l| l == label);
+        return result;
+    }
+    if app.get_webview_window(&label).is_none() {
+        return fail("The window was closed before a passkey was added.");
+    }
+    close_browsers(app, |l| l == label);
+
+    let creds = st.read(|d| Ok(d.account(id)?.login.clone()))?;
     let prefill = creds.map(|c| (c.username, c.password)).unwrap_or_else(|| (meta.username.clone(), String::new()));
     let title = format!("Sign in as {} to save a passkey · Lowdy", meta.username);
     let win = LoginWindow::open(app, &title, Some(prefill), Some(passkey::WINDOWS_ONLY_JS))?;
@@ -694,6 +704,8 @@ async fn create_passkey_in_window(app: &AppHandle, id: &str) -> Res<String> {
     }
     result
 }
+
+const PASSKEY_TITLE: &str = "Choose Add Passkey under Login Methods · Lowdy";
 
 async fn passkey_after_login(app: &AppHandle, label: &str, meta: &AccountMeta, signed_in: &mut bool) -> Res<String> {
     let st = app.state::<AppState>();
@@ -708,30 +720,41 @@ async fn passkey_after_login(app: &AppHandle, label: &str, meta: &AccountMeta, s
     if let Some(k) = create_passkey(app, &cookie).await? {
         return Ok(k);
     }
-    let settings: tauri::Url = "https://www.roblox.com/my/account#!/info".parse().unwrap();
+    add_passkey_on_page(app, label, meta, cookie, &before).await
+}
+
+/// Show Roblox's settings page in a signed-in window and wait for a passkey
+/// that isn't in `before`. Returns its id.
+async fn add_passkey_on_page(app: &AppHandle, label: &str, meta: &AccountMeta, session: String, before: &[String]) -> Res<String> {
+    let st = app.state::<AppState>();
     if let Some(w) = app.get_webview_window(label) {
-        let _ = w.set_title("Choose Add Passkey under Login Methods · Lowdy");
+        let _ = w.set_title(PASSKEY_TITLE);
         let _ = w.set_size(tauri::LogicalSize::new(1100.0, 820.0));
         let _ = w.center();
-        w.navigate(settings)?;
+        w.navigate("https://www.roblox.com/my/account#!/info".parse().unwrap())?;
         let _ = w.set_focus();
     }
+    let (app2, label2, name, uid, last) = (app.clone(), label.to_string(), meta.label(), meta.user_id, session.clone());
+    tauri::async_runtime::spawn(async move { keep_browser_session(&app2, &label2, &name, uid, last).await });
     let deadline = now_ms() + 10 * 60_000;
-    let mut agreed = 0;
     loop {
         tokio::time::sleep(Duration::from_secs(4)).await;
-        finish_agreeing(app, label, &meta.label(), &cookie, &mut agreed).await;
         // Look at the window before the list, so a passkey added just before
         // the window closed still counts.
         let open = app.get_webview_window(label).is_some();
-        if let Ok(now) = st.rbx.passkey_ids(&cookie).await {
+        // The page may have been handed a newer session, which is saved by now.
+        let now = match st.rbx.passkey_ids(&session).await {
+            Err(AppError::SessionExpired) => st.rbx.passkey_ids(&st.secret(&meta.id)?.0).await,
+            r => r,
+        };
+        if let Ok(now) = now {
             if let Some(new) = now.into_iter().find(|k| !before.contains(k)) {
                 // Keep one spelling of the id, whichever base64 Roblox used.
                 return Ok(passkey::b64(&passkey::unb64(&new)?));
             }
         }
         if !open {
-            return fail("The window was closed before a passkey was added.");
+            return fail("The window was closed before a passkey was added. If Roblox's page didn't load, open the account's browser, sign out and back in there, then try again.");
         }
         if now_ms() > deadline {
             return fail("No passkey was added in time. Try again when you're ready.");
@@ -800,44 +823,59 @@ pub async fn open_account_browser(app: AppHandle, id: String) -> Res<()> {
         let _ = w.set_focus();
         return Ok(());
     }
-    // A persistent, per-account profile so each account keeps its own logged-in
-    // session and they don't clobber each other.
-    let dir = app.path().app_data_dir()?.join("browser").join(profile_name(&meta));
-    let _ = std::fs::create_dir_all(&dir);
-
-    // Start on a real Roblox page (logged out) so WebView2 initializes its core
-    // and warms the profile's cookie store for roblox.com before we inject.
-    let start: tauri::Url = "https://www.roblox.com/login".parse().unwrap();
-    let _win = WebviewWindowBuilder::new(&app, &label, WebviewUrl::External(start))
-        .title(format!("{} · Roblox (Lowdy)", meta.label()))
-        .inner_size(1200.0, 820.0)
-        .center()
-        .data_directory(dir)
-        // Room for a whole page's requests, for `PAGE_ERRORS_JS`.
-        .initialization_script("try{performance.setResourceTimingBufferSize(3000)}catch(e){}")
-        .build()?;
+    account_window(&app, &label, &format!("{} · Roblox (Lowdy)", meta.label()), &meta, None)?;
 
     let app2 = app.clone();
     tauri::async_runtime::spawn(async move {
         let st = app2.state::<AppState>();
         let name = meta.label();
-        // A profile that's already signed in to this account keeps its session.
-        let own = own_session(&app2, &label, &meta, &cookie).await;
-        let in_use = own.clone().unwrap_or(cookie);
-        if app2.get_webview_window(&label).is_none() {
+        let Some((session, own)) = sign_window_in(&app2, &label, &meta, cookie).await else {
+            if let Some(w) = app2.get_webview_window(&label) {
+                let _ = w.navigate("https://www.roblox.com/login".parse().unwrap());
+                st.log(&app2, "error", format!("Couldn't sign the browser in as {name}. You can sign in by hand in its window; Lowdy keeps that sign-in for next time."));
+            }
             return;
-        }
-        if own.is_none() && !inject_session(&app2, &label, &in_use).await {
-            st.log(&app2, "error", format!("Couldn't sign the browser in as {name}. You can sign in by hand in its window; Lowdy keeps that sign-in for next time."));
-            return;
-        }
+        };
         if let Some(w) = app2.get_webview_window(&label) {
             let _ = w.navigate("https://www.roblox.com/home".parse().unwrap());
         }
-        st.log(&app2, "info", format!("Opened browser for {name} ({}).", if own.is_some() { "already signed in" } else { "saved session copied in" }));
-        keep_browser_session(&app2, &label, &name, meta.user_id, in_use).await;
+        st.log(&app2, "info", format!("Opened browser for {name} ({}).", if own { "already signed in" } else { "saved session copied in" }));
+        keep_browser_session(&app2, &label, &name, meta.user_id, session).await;
     });
     Ok(())
+}
+
+/// Open a window on an account's own browser profile, which keeps its sign-in
+/// apart from other accounts'. Sign it in with `sign_window_in`.
+fn account_window(app: &AppHandle, label: &str, title: &str, meta: &AccountMeta, script: Option<&str>) -> Res<()> {
+    let dir = app.path().app_data_dir()?.join("browser").join(profile_name(meta));
+    let _ = std::fs::create_dir_all(&dir);
+    // Start on Roblox so WebView2 is ready for its cookies, but not on the login
+    // page: that one offers passkeys as it loads, which an account that's about
+    // to be signed in has no use for.
+    let start: tauri::Url = "https://www.roblox.com/robots.txt".parse().unwrap();
+    let mut b = WebviewWindowBuilder::new(app, label, WebviewUrl::External(start))
+        .title(title)
+        .inner_size(1200.0, 820.0)
+        .center()
+        .data_directory(dir)
+        // Room for a whole page's requests, for `PAGE_ERRORS_JS`.
+        .initialization_script("try{performance.setResourceTimingBufferSize(3000)}catch(e){}");
+    if let Some(js) = script {
+        b = b.initialization_script(js);
+    }
+    b.build()?;
+    Ok(())
+}
+
+/// Sign an account's window in. Returns the session it ended up with and whether
+/// that was the window's own, or `None` if that failed or the window was closed.
+async fn sign_window_in(app: &AppHandle, label: &str, meta: &AccountMeta, saved: String) -> Option<(String, bool)> {
+    // A profile that's already signed in to this account keeps its session.
+    if let Some(own) = own_session(app, label, meta, &saved).await {
+        return Some((own, true));
+    }
+    inject_session(app, label, &saved).await.then_some((saved, false))
 }
 
 /// Every .ROBLOSECURITY cookie a window would send to www.roblox.com, or `None`
@@ -1377,7 +1415,7 @@ pub fn remove_accounts(app: AppHandle, st: St, ids: Vec<String>) -> Res<()> {
     if let Ok(dir) = app.path().app_data_dir() {
         for id in &ids {
             let label = browser_label(id);
-            close_browsers(&app, |l| l == label);
+            close_browsers(&app, |l| l.starts_with(&label));
             let profile = dir.join("browser").join(id);
             if uuid::Uuid::try_parse(id).is_ok() && profile.exists() {
                 remove_dir_soon(profile);
@@ -2020,7 +2058,7 @@ pub async fn test_notification(app: AppHandle) -> Res<()> {
 pub fn clear_browser_session(app: AppHandle, id: String) -> Res<()> {
     let own = app.state::<AppState>().write(|d| Ok(d.account_mut(&id)?.meta.browser_dir.take()))?;
     let label = browser_label(&id);
-    close_browsers(&app, |l| l == label);
+    close_browsers(&app, |l| l.starts_with(&label));
     let dir = app.path().app_data_dir()?.join("browser");
     if let Some(name) = own.filter(|n| is_login_profile(n)) {
         remove_dir_soon(dir.join(name));

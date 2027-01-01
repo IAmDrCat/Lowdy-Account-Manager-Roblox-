@@ -1148,7 +1148,7 @@ async function savePasskey() {
   if (!a || S.savingPasskey) return;
   if (a.passkeyId && !(await confirmBox('Save another passkey?', 'Lowdy already saved a Windows passkey for this account. Only do this if you deleted it from Windows.', 'Save passkey', false))) return;
   S.savingPasskey = true;
-  toast('Confirm with Windows Hello. If a Roblox window opens, sign in there first.', 'info', 9000);
+  toast('Confirm with Windows Hello. If a Roblox window opens, choose Add Passkey under Login Methods.', 'info', 9000);
   try {
     await run(() => api('save_passkey', { id: a.id }), `Windows passkey saved for ${nameOf(a)}`);
   } finally {
